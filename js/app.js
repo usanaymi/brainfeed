@@ -104,8 +104,15 @@
       .replace(/^[^a-z0-9\u00e4\u00f6\u00fc\u00df]+|[^a-z0-9\u00e4\u00f6\u00fc\u00df]+$/gi, '');
   }
 
+  /** Entfernt Zeilen, die nur aus einem Code-Zaun bestehen (```json …) – auch mitten im Text. */
+  function stripFenceLines(text) {
+    return String(text == null ? '' : text).split(/\r?\n/).filter(function (line) {
+      return !/^\s*```[\w-]*\s*$/.test(line);
+    }).join('\n');
+  }
+
   function stripCodeFences(rawText) {
-    var s = String(rawText == null ? '' : rawText).trim();
+    var s = stripFenceLines(rawText).trim();
     if (s.indexOf(FENCE) === 0) {
       var nl = s.indexOf('\n');
       s = nl !== -1 ? s.slice(nl + 1) : s.slice(3);
@@ -113,6 +120,71 @@
     s = s.trim();
     if (s.length >= 3 && s.slice(-3) === FENCE) s = s.slice(0, -3);
     return s.trim();
+  }
+
+  /**
+   * v9: Struktur-Check für JSON-Text. truncated = endet mit offenen Klammern oder offenem String
+   * (typisch, wenn die KI-Antwort zu lang war); extraAfterEnd = nach dem ersten JSON folgt noch etwas.
+   */
+  function jsonStructureInfo(text) {
+    var s = String(text == null ? '' : text);
+    var depth = 0, inStr = false, esc = false, started = false, closedAt = -1;
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i);
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{' || ch === '[') { depth++; started = true; }
+      else if (ch === '}' || ch === ']') {
+        depth--;
+        if (depth === 0 && started && closedAt === -1) closedAt = i;
+      }
+    }
+    return {
+      truncated: started && (depth > 0 || inStr),
+      extraAfterEnd: closedAt !== -1 && s.slice(closedAt + 1).trim().length > 0
+    };
+  }
+
+  /** Zustand des Import-Textes für die Live-Anzeige unter dem Eingabefeld. */
+  function analyzeImportText(raw) {
+    var chars = String(raw == null ? '' : raw).length;
+    var text = stripCodeFences(raw);
+    if (!text) return { state: 'empty', chars: 0 };
+    try {
+      var data = JSON.parse(text);
+      return {
+        state: 'ok',
+        chars: chars,
+        concepts: data && Array.isArray(data.concepts) ? data.concepts.length : 0,
+        listed: data && Array.isArray(data.conceptList) ? data.conceptList.length : 0
+      };
+    } catch (err) {
+      var info = jsonStructureInfo(text);
+      if (info.truncated) return { state: 'truncated', chars: chars };
+      if (info.extraAfterEnd) return { state: 'double', chars: chars };
+      return { state: 'invalid', chars: chars, message: err.message };
+    }
+  }
+
+  /**
+   * Hängt die Fortsetzung einer abgeschnittenen KI-Antwort an: Code-Zäune fallen weg,
+   * ein am Übergang wiederholtes Stück wird nur einmal übernommen. Kein Trennzeichen,
+   * denn die Fortsetzung kann mitten in einem Wort oder String beginnen.
+   */
+  function appendContinuation(existing, addition) {
+    var a = stripFenceLines(existing).replace(/[\r\n]+$/, '');
+    var b = stripFenceLines(addition).replace(/^[\r\n]+/, '');
+    if (!a) return b;
+    var max = Math.min(600, a.length, b.length), overlap = 0;
+    for (var k = max; k >= 12; k--) {
+      if (a.slice(-k) === b.slice(0, k)) { overlap = k; break; }
+    }
+    return a + b.slice(overlap);
   }
 
   function copyToClipboard(text) {
@@ -386,7 +458,8 @@
     'VORGEHEN:',
     '1. Lies das Skript vollständig. Liste zuerst in "conceptList" ALLE prüfungsrelevanten Konzepte mit Skriptstelle (Kapitel und Seite). Lass Organisatorisches, Gliederung und Literaturlisten weg.',
     '2. Erstelle dann in "concepts" zu JEDEM Eintrag der Liste die Slides, mit derselben "id".',
-    '3. Ist das Skript zu groß für eine Antwort, bearbeite nur ganze Kapitel vollständig und nenne die offenen Kapitel in "remaining". Sonst bleibt "remaining" leer.',
+    '3. Lange Skripte in Teilen: Liefere pro Antwort höchstens 8 Konzepte vollständig mit allen Slides. "conceptList" enthält trotzdem IMMER die vollständige Liste aller Konzepte. Trage die IDs der noch fehlenden Konzepte in "remaining" ein (z. B. "c9, c10, c11"). Wenn ich "weiter" schreibe, lieferst du die nächsten Konzepte wieder als vollständiges, gültiges JSON nach demselben Schema. Ist alles geliefert, bleibt "remaining" leer.',
+    '4. Brich nie mitten im JSON ab – lieber weniger Konzepte pro Antwort.',
     '',
     'PFLICHTREGELN:',
     '- Verwende ausschließlich Inhalte aus dem Skript. Erfinde nichts dazu.',
@@ -521,7 +594,9 @@
       slideSeenAt: {},
       userComments: {},
       attempts: [],
-      savedRetries: {}
+      savedRetries: {},
+      choiceOrders: {},
+      collections: []
     };
   }
 
@@ -572,13 +647,80 @@
   }
 
   // ---- B5: Prüfungsdatum ----------------------------------------------------
-  /** Prüfungszeitpunkt eines Decks (lokal, EXAM_HOUR Uhr) oder null. */
-  function examAtForDeck(deck) {
-    if (!deck || typeof deck.examDate !== 'string') return null;
-    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(deck.examDate);
+  /** 'YYYY-MM-DD' → Prüfungszeitpunkt (lokal, EXAM_HOUR Uhr) oder null. */
+  function parseExamDate(iso) {
+    if (typeof iso !== 'string') return null;
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
     if (!m) return null;
     var d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), EXAM_HOUR, 0, 0, 0);
     return isFinite(d.getTime()) ? d.getTime() : null;
+  }
+
+  // ---- v9: Sammlungen (Notebooks mit mehreren Decks) ----------------------------
+  function findCollection(targetStore, id) {
+    var cols = (targetStore && targetStore.collections) || [];
+    for (var i = 0; i < cols.length; i++) if (cols[i].id === id) return cols[i];
+    return null;
+  }
+
+  function createCollection(targetStore, title) {
+    if (!Array.isArray(targetStore.collections)) targetStore.collections = [];
+    var n = targetStore.collections.length + 1;
+    var col = {
+      id: generateUUID(),
+      title: (typeof title === 'string' && title.trim()) ? title.trim() : 'Sammlung ' + n,
+      examDate: null,
+      inFeed: true,
+      createdAt: Date.now()
+    };
+    targetStore.collections.push(col);
+    return col;
+  }
+
+  function decksInCollection(targetStore, colId) {
+    return (targetStore.decks || []).filter(function (d) { return d.collectionId === colId; });
+  }
+
+  /** Sammlung auflösen: die Decks bleiben erhalten und stehen danach ohne Sammlung da. */
+  function removeCollection(targetStore, colId) {
+    var cols = targetStore.collections || [];
+    for (var i = 0; i < cols.length; i++) {
+      if (cols[i].id === colId) {
+        cols.splice(i, 1);
+        decksInCollection(targetStore, colId).forEach(function (d) { d.collectionId = null; });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Ein Deck ist im Feed, wenn es selbst und seine Sammlung aktiv sind. */
+  function isDeckActive(targetStore, deck) {
+    if (!deck || !deck.inFeed) return false;
+    var col = deck.collectionId ? findCollection(targetStore, deck.collectionId) : null;
+    return !col || col.inFeed !== false;
+  }
+
+  /**
+   * Welcher Prüfungstermin gilt für ein Deck: ein eigenes Datum, sonst das seiner Sammlung.
+   * Bei einem Sammlungs-Datum planen alle Decks der Sammlung ohne eigenes Datum gemeinsam.
+   */
+  function examScopeForDeck(deck, targetStore) {
+    if (!deck) return null;
+    var own = parseExamDate(deck.examDate);
+    if (own) return { key: deck.id, examAt: own, decks: [deck], label: deck.title, kind: 'deck' };
+    var ts = targetStore || store;
+    var col = deck.collectionId ? findCollection(ts, deck.collectionId) : null;
+    var colAt = col ? parseExamDate(col.examDate) : null;
+    if (!colAt) return null;
+    var decks = decksInCollection(ts, col.id).filter(function (d) { return !parseExamDate(d.examDate); });
+    return { key: 'col:' + col.id, examAt: colAt, decks: decks, label: col.title, kind: 'collection' };
+  }
+
+  /** Prüfungszeitpunkt eines Decks (eigenes Datum oder das der Sammlung) oder null. */
+  function examAtForDeck(deck, targetStore) {
+    var scope = examScopeForDeck(deck, targetStore);
+    return scope ? scope.examAt : null;
   }
 
   /** Keine Fälligkeit hinter der Prüfung: zu späte Termine rücken auf die Mitte der Restzeit. */
@@ -606,10 +748,24 @@
    * der letzte Tag vor der Prüfung bleibt fürs Wiederholen.
    */
   function computeExamPlan(deck, targetStore, nowMs) {
-    var examAt = examAtForDeck(deck);
-    if (!examAt) return null;
+    return computeExamPlanForScope(examScopeForDeck(deck, targetStore), targetStore, nowMs);
+  }
+
+  /** Plan für eine Sammlung (nur deren Datum, alle Decks ohne eigenes Datum). */
+  function computeCollectionPlan(col, targetStore, nowMs) {
+    var at = col ? parseExamDate(col.examDate) : null;
+    if (!at) return null;
+    var decks = decksInCollection(targetStore, col.id).filter(function (d) { return !parseExamDate(d.examDate); });
+    return computeExamPlanForScope({ key: 'col:' + col.id, examAt: at, decks: decks, label: col.title, kind: 'collection' }, targetStore, nowMs);
+  }
+
+  function computeExamPlanForScope(scope, targetStore, nowMs) {
+    if (!scope) return null;
+    var examAt = scope.examAt;
     var now = typeof nowMs === 'number' ? nowMs : Date.now();
-    var concepts = deck.concepts || [];
+    var concepts = [];
+    scope.decks.forEach(function (d) { concepts = concepts.concat(d.concepts || []); });
+    var deck = { concepts: concepts };
     var newCount = 0, openCount = 0;
     for (var i = 0; i < concepts.length; i++) {
       var st = ensureConceptState(targetStore, concepts[i].id);
@@ -617,7 +773,7 @@
       if (st.stage < 3) openCount++;
     }
     if (now >= examAt) {
-      return { examAt: examAt, past: true, daysLeft: 0, learnDays: 0, newCount: newCount, openCount: openCount, newPerDay: 0, introducedToday: 0, tooTight: false };
+      return { examAt: examAt, past: true, daysLeft: 0, learnDays: 0, newCount: newCount, openCount: openCount, newPerDay: 0, introducedToday: 0, tooTight: false, scopeKey: scope.key, label: scope.label, kind: scope.kind };
     }
     var daysLeft = Math.round((startOfLocalDay(examAt) - startOfLocalDay(now)) / DAY_MS);
     var learnDays = Math.max(0, daysLeft - 1) + (daysLeft <= 1 ? 1 : 0);
@@ -628,7 +784,8 @@
     return {
       examAt: examAt, past: false, daysLeft: daysLeft, learnDays: learnDays,
       newCount: newCount, openCount: openCount, newPerDay: newPerDay,
-      introducedToday: introducedToday, tooTight: tooTight
+      introducedToday: introducedToday, tooTight: tooTight,
+      scopeKey: scope.key, label: scope.label, kind: scope.kind
     };
   }
 
@@ -797,7 +954,7 @@
     // C3: Sonder-Slides werden protokolliert, verändern aber den Lernplan nicht
     if (params.special) return { attempt: attempt, state: curr, prevStage: curr.stage };
 
-    var examAt = params.examAt !== undefined ? params.examAt : examAtForDeck(findDeckForConcept(targetStore, params.conceptId));
+    var examAt = params.examAt !== undefined ? params.examAt : examAtForDeck(findDeckForConcept(targetStore, params.conceptId), targetStore);
     var updated = applyAttempt(curr, attempt, now, sess, { examAt: examAt });
     targetStore.conceptStates[params.conceptId] = updated;
     return { attempt: attempt, state: updated, prevStage: curr.stage };
@@ -865,19 +1022,49 @@
   // =========================================================================
   // 5. MILESTONE A5: INTELLIGENT FEED SELECTION ENGINE (FeedSelector)
   // =========================================================================
-  function shuffleChoiceOptions(options, correctIndex, rngFn) {
-    var rng = typeof rngFn === 'function' ? rngFn : Math.random;
+  function shuffledOrder(n, rng) {
     var indices = [];
-    for (var i = 0; i < options.length; i++) indices.push(i);
+    for (var i = 0; i < n; i++) indices.push(i);
     for (var j = indices.length - 1; j > 0; j--) {
       var k = Math.floor(rng() * (j + 1));
       var tmp = indices[j];
       indices[j] = indices[k];
       indices[k] = tmp;
     }
+    return indices;
+  }
+
+  /**
+   * Mischt die Antwortoptionen. Mit prevOrder (Reihenfolge beim letzten Mal) gilt bei Wiederholungen:
+   * andere Reihenfolge UND die richtige Antwort steht an einer anderen Stelle – man lernt den Inhalt,
+   * nicht die Position.
+   */
+  function shuffleChoiceOptions(options, correctIndex, rngFn, prevOrder) {
+    var rng = typeof rngFn === 'function' ? rngFn : Math.random;
+    var n = options.length;
+    var indices = shuffledOrder(n, rng);
+    var hasPrev = Array.isArray(prevOrder) && prevOrder.length === n && n >= 2;
+    if (hasPrev) {
+      var prevPos = prevOrder.indexOf(correctIndex);
+      var tooSimilar = function (ord) {
+        return ord.join(',') === prevOrder.join(',') || ord.indexOf(correctIndex) === prevPos;
+      };
+      for (var t = 0; t < 12 && tooSimilar(indices); t++) indices = shuffledOrder(n, rng);
+      // Rückfall: alles um eine Stelle rotieren – jede Option (auch die richtige) wechselt garantiert den Platz
+      if (tooSimilar(indices)) indices = prevOrder.slice(1).concat(prevOrder[0]);
+    }
     var displayOptions = indices.map(function (origIdx) { return options[origIdx]; });
     var displayCorrectIndex = indices.indexOf(correctIndex);
-    return { displayOptions: displayOptions, displayCorrectIndex: displayCorrectIndex };
+    return { displayOptions: displayOptions, displayCorrectIndex: displayCorrectIndex, order: indices };
+  }
+
+  /** Mischt eine tap_choice-Slide und merkt sich die Reihenfolge für die nächste Wiederholung. */
+  function shuffleForSlide(targetStore, slide, rngFn) {
+    if (!targetStore.choiceOrders || typeof targetStore.choiceOrders !== 'object') targetStore.choiceOrders = {};
+    var prev = slide.synthetic ? null : targetStore.choiceOrders[slide.id];
+    var sh = shuffleChoiceOptions(slide.options, slide.correct_index, rngFn, prev);
+    if (!slide.synthetic) targetStore.choiceOrders[slide.id] = sh.order;
+    return sh;
   }
 
   function stripMarkup(str) {
@@ -1122,7 +1309,7 @@
     };
 
     if (slide.type === 'tap_choice' && Array.isArray(slide.options)) {
-      var shuffled = shuffleChoiceOptions(slide.options, slide.correct_index, this.rngFn);
+      var shuffled = shuffleForSlide(this.store, slide, this.rngFn);
       item.displayOptions = shuffled.displayOptions;
       item.displayCorrectIndex = shuffled.displayCorrectIndex;
     }
@@ -1149,21 +1336,24 @@
   FeedSelector.prototype._newCapReached = function (conceptId, now, cache) {
     if (this.freePractice) return false;
     var deck = this.conceptDeck[conceptId];
-    if (!deck || !deck.examDate) return false;
-    if (cache[deck.id] === undefined) {
-      var plan = computeExamPlan(deck, this.store, now);
+    // v9: Termin des Decks oder seiner Sammlung; bei einer Sammlung teilen sich alle Decks das Kontingent
+    var scope = examScopeForDeck(deck, this.store);
+    if (!scope) return false;
+    var key = scope.key;
+    if (cache[key] === undefined) {
+      var plan = computeExamPlanForScope(scope, this.store, now);
       if (!plan || plan.past) {
-        cache[deck.id] = false;
+        cache[key] = false;
       } else {
-        var started = this.newStartedIds[deck.id] || {};
+        var started = this.newStartedIds[key] || {};
         var pendingStarted = 0;
         for (var cid in started) {
           if (Object.prototype.hasOwnProperty.call(started, cid) && ensureConceptState(this.store, cid).stage === 0) pendingStarted++;
         }
-        cache[deck.id] = (plan.introducedToday + pendingStarted) >= plan.newPerDay;
+        cache[key] = (plan.introducedToday + pendingStarted) >= plan.newPerDay;
       }
     }
-    return cache[deck.id];
+    return cache[key];
   };
 
   FeedSelector.prototype._isDueForSession = function (st, now) {
@@ -1264,8 +1454,10 @@
     if (category === 'new') {
       var deck = this.conceptDeck[c.id];
       if (deck) {
-        if (!this.newStartedIds[deck.id]) this.newStartedIds[deck.id] = {};
-        this.newStartedIds[deck.id][c.id] = true;
+        var sc = examScopeForDeck(deck, this.store);
+        var sk = sc ? sc.key : deck.id;
+        if (!this.newStartedIds[sk]) this.newStartedIds[sk] = {};
+        this.newStartedIds[sk][c.id] = true;
       }
     }
     return this._buildServedPayload(c, found.pick.slide, false, category, {
@@ -1478,7 +1670,14 @@
   }
 
   var ImportValidator = {
-    validateFullImport: function (rawText) {
+    /**
+     * options.existingSourceIds: Konzept-IDs, die schon im Ziel-Deck stehen (stückweiser Import).
+     * Fehlen Konzepte der Liste, ist das nur dann ok, wenn die KI noch etwas in "remaining" ankündigt;
+     * sie werden dann als "pending" zurückgegeben.
+     */
+    validateFullImport: function (rawText, options) {
+      var opts = options || {};
+      var existing = opts.existingSourceIds || {};
       var base = this.validateSlideImport(rawText);
       var data = null;
       try { data = JSON.parse(stripCodeFences(rawText)); } catch (err) { return base; }
@@ -1487,9 +1686,18 @@
       }
       var list = this.validateConceptList(JSON.stringify(data.conceptList));
       if (!list.ok) return { ok: false, errors: list.errors.concat(base.errors), parsed: null };
-      var full = this.validateSlideImport(rawText, { expectedConcepts: list.concepts });
+      var remaining = [].concat(data.remaining || []).join(', ').trim();
+      var mustCover = list.concepts.filter(function (c) { return !existing[c.id]; });
+      var full = this.validateSlideImport(rawText, { expectedConcepts: remaining ? [] : mustCover });
+      var covered = {};
+      (Array.isArray(data.concepts) ? data.concepts : []).forEach(function (c) {
+        if (c && typeof c.id === 'string') covered[c.id.trim()] = true;
+      });
       full.conceptList = list.concepts;
-      full.remaining = [].concat(data.remaining || []).join(', ').trim();
+      full.remaining = remaining;
+      full.covered = covered;
+      full.pending = mustCover.filter(function (c) { return !covered[c.id]; });
+      full.alreadyImported = list.concepts.filter(function (c) { return existing[c.id]; });
       return full;
     },
 
@@ -1531,6 +1739,13 @@
 
       var parsed;
       try { parsed = JSON.parse(cleaned); } catch (err) {
+        var info = jsonStructureInfo(cleaned);
+        if (info.truncated) {
+          return { ok: false, truncated: true, errors: ['Der JSON-Text endet mittendrin (' + cleaned.length.toLocaleString('de-DE') + ' Zeichen) – die KI-Antwort wurde abgeschnitten. Schreib der KI „weiter“ und hänge die Antwort mit „Fortsetzung anhängen“ an, oder lass sie das Skript in Teilen liefern (steht so im Prompt).'], parsed: null };
+        }
+        if (info.extraAfterEnd) {
+          return { ok: false, errors: ['Hier stehen zwei JSON-Antworten hintereinander. Bitte jede Antwort einzeln importieren (Ziel: dasselbe Deck).'], parsed: null };
+        }
         return { ok: false, errors: ['Ungültiges JSON: ' + err.message], parsed: null };
       }
 
@@ -1736,10 +1951,16 @@
     }
     var deckId = existingDeck ? existingDeck.id : generateUUID();
     var addedConcepts = [];
+    var skipped = [];
+    // v9: Beim stückweisen Import nichts doppelt anlegen, was schon im Deck steht
+    var known = {};
+    if (existingDeck) (existingDeck.concepts || []).forEach(function (c) { if (c.sourceId) known[c.sourceId] = true; });
 
     var rawConcepts = parsedDeck.concepts || [];
     for (var ci = 0; ci < rawConcepts.length; ci++) {
       var rc = rawConcepts[ci];
+      var srcId = (typeof rc.id === 'string' && rc.id.trim()) ? rc.id.trim() : '';
+      if (srcId && known[srcId]) { skipped.push(srcId); continue; }
       var cid = deckId + '::c::' + generateUUID();
       var cRef = typeof rc.sourceRef === 'string' ? rc.sourceRef.trim() : '';
       var slides = [];
@@ -1765,7 +1986,7 @@
         targetStore.activeDeckId = existingDeck.id;
         existingDeck.inFeed = true;
       }
-      return { deck: existingDeck, addedConcepts: addedConcepts, appended: true };
+      return { deck: existingDeck, addedConcepts: addedConcepts, appended: true, skipped: skipped };
     }
 
     var deckTitle = (typeof opts.titleOverride === 'string' && opts.titleOverride.trim())
@@ -1777,6 +1998,7 @@
       title: deckTitle,
       examDate: null,
       inFeed: opts.activate !== false,
+      collectionId: (opts.collectionId && findCollection(targetStore, opts.collectionId)) ? opts.collectionId : null,
       createdAt: Date.now(),
       concepts: addedConcepts
     };
@@ -1802,6 +2024,7 @@
       for (var si = 0; si < (c.slides || []).length; si++) {
         delete targetStore.userComments[c.slides[si].id];
         if (targetStore.slideSeenAt) delete targetStore.slideSeenAt[c.slides[si].id];
+        if (targetStore.choiceOrders) delete targetStore.choiceOrders[c.slides[si].id];
       }
     }
     targetStore.attempts = (targetStore.attempts || []).filter(function (a) {
@@ -1866,6 +2089,7 @@
             examDate: (typeof d.examDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.examDate)) ? d.examDate : null,
             // C1: ältere Stände kannten nur ein aktives Deck – nur dieses startet im Feed
             inFeed: typeof d.inFeed === 'boolean' ? d.inFeed : (d.id === parsed.activeDeckId),
+            collectionId: (typeof d.collectionId === 'string' && d.collectionId) ? d.collectionId : null,
             createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
             concepts: cleanConcepts
           });
@@ -1893,6 +2117,25 @@
       if (parsed.savedRetries && typeof parsed.savedRetries === 'object') {
         clean.savedRetries = parsed.savedRetries;
       }
+      if (parsed.choiceOrders && typeof parsed.choiceOrders === 'object') {
+        clean.choiceOrders = parsed.choiceOrders;
+      }
+      // v9: Sammlungen übernehmen; Decks mit unbekannter Sammlung stehen danach ohne Sammlung da
+      if (Array.isArray(parsed.collections)) {
+        parsed.collections.forEach(function (c) {
+          if (!c || typeof c !== 'object' || typeof c.id !== 'string' || !c.id) return;
+          clean.collections.push({
+            id: c.id,
+            title: (typeof c.title === 'string' && c.title.trim()) ? c.title.trim() : 'Sammlung',
+            examDate: parseExamDate(c.examDate) ? c.examDate : null,
+            inFeed: c.inFeed !== false,
+            createdAt: typeof c.createdAt === 'number' ? c.createdAt : Date.now()
+          });
+        });
+      }
+      clean.decks.forEach(function (d) {
+        if (d.collectionId && !findCollection(clean, d.collectionId)) d.collectionId = null;
+      });
 
       if (parsed.legacyV3Imported) clean.legacyV3Imported = true;
       var foundActive = clean.decks.some(function (d) { return d.id === parsed.activeDeckId; });
@@ -2115,7 +2358,8 @@
   /** C1: alle Decks, die sich im Feed mischen (mindestens das fokussierte Deck). */
   function getFeedDecks() {
     if (!store || !Array.isArray(store.decks)) return [];
-    var list = store.decks.filter(function (d) { return d.inFeed; });
+    // v9: Deck und seine Sammlung müssen aktiv sein
+    var list = store.decks.filter(function (d) { return isDeckActive(store, d); });
     if (list.length === 0) {
       var a = getActiveDeck();
       if (a) list = [a];
@@ -2161,6 +2405,8 @@
   // Ruhige Themenfarben (bewusst ohne Alarmrot)
   var TOPIC_HUES = [228, 262, 192, 165, 36, 296, 140, 208];
   var ORB_COUNT = 24;
+  // Kleine, hellere Funken: driften immer frei (auch im geordneten Gitter) und flackern sanft
+  var SPARK_COUNT = 12;
   var canvasW = window.innerWidth || 360;
   var canvasH = window.innerHeight || 640;
   var orbs = [];
@@ -2171,8 +2417,8 @@
   // Schwung in Scrollrichtung: vel = Drift pro Frame, offset = federnde Verschiebung, drag = Finger-Parallaxe
   // target = gewünschte Driftgeschwindigkeit (klingt langsam ab), vel folgt ihr weich (kein Ruck),
   // sway = sanfter Versatz des geordneten Gitters, der langsam zurückschwingt
-  var FLOW_KICK = 1.4;
-  var FLOW_MAX = 3;
+  var FLOW_KICK = 3.4;
+  var FLOW_MAX = 7;
   var flow = { vel: 0, target: 0, sway: 0, lastT: 0 };
   var bg = { mastery: 0, hue: TOPIC_HUES[0], targetMastery: 0, targetHue: TOPIC_HUES[0] };
 
@@ -2185,9 +2431,10 @@
     return h >>> 0;
   }
 
+  /** Farbe zeigt das Thema: Decks einer Sammlung teilen sich ihre Farbe. */
   function deckHue(deck) {
     if (!deck) return TOPIC_HUES[0];
-    return TOPIC_HUES[hashString(String(deck.id)) % TOPIC_HUES.length];
+    return TOPIC_HUES[hashString(String(deck.collectionId || deck.id)) % TOPIC_HUES.length];
   }
 
   /** Ordnungsgrad 0 (Nebel) … 1 (Gitter) aus der Beherrschung eines Decks. */
@@ -2234,6 +2481,7 @@
     var cols = Math.max(3, Math.round(Math.sqrt(ORB_COUNT * canvasW / Math.max(1, canvasH))));
     var rows = Math.ceil(ORB_COUNT / cols);
     for (var i = 0; i < orbs.length; i++) {
+      if (orbs[i].spark) continue;
       var cx = i % cols, cy = Math.floor(i / cols);
       var offset = (cy % 2) ? 0.5 : 0;
       orbs[i].col = cx;
@@ -2243,22 +2491,35 @@
     }
   }
 
+  /**
+   * Jedes Partikel wandert in sanften Bögen (angle dreht sich langsam) und „atmet“ in der Helligkeit
+   * (tw = eigene Phase, twSpeed = eigenes Tempo von einigen Sekunden). Ruhig, aber erkennbar lebendig.
+   */
+  function makeOrb(spark) {
+    var r = Math.random;
+    return {
+      spark: spark,
+      wx: r() * canvasW,
+      wy: r() * canvasH,
+      angle: r() * Math.PI * 2,
+      speed: spark ? 0.35 + r() * 0.3 : 0.2 + r() * 0.22,
+      seed: r() * 1000,
+      rFog: spark ? 14 + r() * 22 : 80 + r() * 150,
+      rOrd: spark ? 10 + r() * 10 : 16 + r() * 8,
+      alphaFog: spark ? 0.28 + r() * 0.2 : 0.12 + r() * 0.14,
+      phase: r() * Math.PI * 2,
+      tw: r() * Math.PI * 2,
+      twSpeed: (Math.PI * 2) / ((spark ? 2.6 + r() * 2.4 : 4 + r() * 4) * 60),
+      twAmp: spark ? 0.6 + r() * 0.25 : 0.35 + r() * 0.2,
+      shade: r() * 2 - 1,
+      depth: spark ? 1.1 + r() * 0.8 : 0.55 + r() * 0.9
+    };
+  }
+
   function initOrbs() {
     orbs = [];
-    for (var i = 0; i < ORB_COUNT; i++) {
-      orbs.push({
-        wx: Math.random() * canvasW,
-        wy: Math.random() * canvasH,
-        vx: (Math.random() - 0.5) * 0.24,
-        vy: (Math.random() - 0.5) * 0.2 - 0.04,
-        rFog: 80 + Math.random() * 150,
-        rOrd: 16 + Math.random() * 8,
-        alphaFog: 0.12 + Math.random() * 0.14,
-        phase: Math.random() * Math.PI * 2,
-        shade: Math.random() * 2 - 1,
-        depth: 0.55 + Math.random() * 0.9
-      });
-    }
+    for (var i = 0; i < ORB_COUNT; i++) orbs.push(makeOrb(false));
+    for (var j = 0; j < SPARK_COUNT; j++) orbs.push(makeOrb(true));
     layoutOrbHomes();
   }
 
@@ -2361,39 +2622,48 @@
     bokehCtx.globalCompositeOperation = 'screen';
     for (var i = 0; i < orbs.length; i++) {
       var o = orbs[i];
+      // Funken bleiben immer frei beweglich; große Partikel ordnen sich mit der Beherrschung
+      var ord = o.spark ? 0 : order;
       if (!reducedMotion) {
-        var speed = 1 - order * 0.85;
-        o.wx += o.vx * speed;
-        // Drift in Scrollrichtung, tiefere Partikel bewegen sich stärker (Parallaxe)
-        o.wy += o.vy * speed + flow.vel * o.depth * f;
-        o.phase += 0.008;
+        var calm = o.spark ? 1 : (1 - order * 0.7);
+        // sanfte Bögen statt gerader Linien
+        o.angle += Math.sin(nowT * 0.00023 + o.seed) * 0.006 * f;
+        o.wx += Math.cos(o.angle) * o.speed * calm * f;
+        // Drift in Scrollrichtung, tiefere Partikel und Funken bewegen sich stärker (Parallaxe)
+        o.wy += Math.sin(o.angle) * o.speed * calm * f + flow.vel * o.depth * f;
+        o.phase += 0.008 * f;
+        o.tw += o.twSpeed * f;
         if (o.wx < -o.rFog) o.wx = canvasW + o.rFog;
         if (o.wx > canvasW + o.rFog) o.wx = -o.rFog;
         if (o.wy < -o.rFog) o.wy = canvasH + o.rFog;
         if (o.wy > canvasH + o.rFog) o.wy = -o.rFog;
       }
-      var breathe = reducedMotion ? 0 : Math.sin(o.phase) * 2.5 * order;
+      var breathe = reducedMotion ? 0 : Math.sin(o.phase) * 2.5 * ord;
+      // Helligkeit atmet langsam (heller/dunkler), bei reduzierter Bewegung ruhig
+      var glow = reducedMotion ? 1 : 1 + o.twAmp * Math.sin(o.tw);
       // Nebel driftet dauerhaft weiter, das geordnete Gitter schwingt sanft aus und zurück
-      var x = o.wx + (o.hx - o.wx) * order;
-      var y = o.wy * (1 - order) + (o.hy + flow.sway * o.depth) * order + breathe;
+      var x = o.wx + ((o.hx || o.wx) - o.wx) * ord;
+      var y = o.wy * (1 - ord) + ((o.hy || o.wy) + flow.sway * o.depth) * ord + breathe;
       var p = pulseAt(nowT, x, y);
-      var rad = (o.rFog + (o.rOrd - o.rFog) * order) * (1 + p * (reducedMotion ? 0 : 0.18));
-      var rgb = hslToRgb(bg.hue + o.shade * 16, 0.55 + 0.2 * order, 0.3 + 0.16 * order);
+      var rad = (o.rFog + (o.rOrd - o.rFog) * ord) * (1 + p * (reducedMotion ? 0 : 0.18)) * (reducedMotion ? 1 : 1 + 0.06 * Math.sin(o.tw * 0.7));
+      var rgb = o.spark
+        ? hslToRgb(bg.hue + o.shade * 24, 0.7, 0.6)
+        : hslToRgb(bg.hue + o.shade * 16, 0.55 + 0.2 * order, 0.3 + 0.16 * order);
       var mix = p * 0.85;
       var r = Math.round(rgb[0] * (1 - mix) + pulseState.color[0] * mix);
       var g = Math.round(rgb[1] * (1 - mix) + pulseState.color[1] * mix);
       var b = Math.round(rgb[2] * (1 - mix) + pulseState.color[2] * mix);
-      var a = (o.alphaFog * (1 - order) + 0.34 * order) * (0.88 + 0.12 * Math.sin(o.phase)) + p * 0.16;
+      var a = Math.min(0.9, (o.alphaFog * (1 - ord) + 0.34 * ord) * glow + p * 0.16);
       var col = r + ',' + g + ',' + b;
       var rg = bokehCtx.createRadialGradient(x, y, 0, x, y, rad);
       rg.addColorStop(0, 'rgba(' + col + ',' + a.toFixed(3) + ')');
-      rg.addColorStop(0.45 + 0.35 * order, 'rgba(' + col + ',' + (a * (0.35 + 0.4 * order)).toFixed(3) + ')');
+      rg.addColorStop(o.spark ? 0.35 : 0.45 + 0.35 * ord, 'rgba(' + col + ',' + (a * (o.spark ? 0.45 : 0.35 + 0.4 * ord)).toFixed(3) + ')');
       rg.addColorStop(1, 'rgba(' + col + ',0)');
       bokehCtx.fillStyle = rg;
       bokehCtx.beginPath();
       bokehCtx.arc(x, y, rad, 0, Math.PI * 2);
       bokehCtx.fill();
-      pts.push({ x: x, y: y, col: o.col, row: o.row });
+      if (!o.spark) pts.push({ x: x, y: y, col: o.col, row: o.row });
     }
     bokehCtx.globalCompositeOperation = 'source-over';
 
@@ -2455,6 +2725,7 @@
   var deckDetailEl = document.getElementById('deckDetail');
   var addDemoBtn = document.getElementById('addDemoBtn');
   var goToImportBtn = document.getElementById('goToImportBtn');
+  var addCollectionBtn = document.getElementById('addCollectionBtn');
   var inspectorToggleBtn = document.getElementById('inspectorToggleBtn');
   var inspectorSummaryEl = document.getElementById('inspectorSummary');
   var inspectorListEl = document.getElementById('inspectorList');
@@ -2479,6 +2750,15 @@
   var step2ErrorTitleEl = document.getElementById('step2ErrorTitle');
   var step2ErrorListEl = document.getElementById('step2ErrorList');
   var copyFixPromptBtn = document.getElementById('copyFixPromptBtn');
+  var copyNextPromptBtn = document.getElementById('copyNextPromptBtn');
+  var newDeckCollectionWrapEl = document.getElementById('newDeckCollectionWrap');
+  var newDeckCollectionSelectEl = document.getElementById('newDeckCollectionSelect');
+  var pasteJsonBtn = document.getElementById('pasteJsonBtn');
+  var appendJsonBtn = document.getElementById('appendJsonBtn');
+  var fileJsonBtn = document.getElementById('fileJsonBtn');
+  var fileJsonInputEl = document.getElementById('fileJsonInput');
+  var clearJsonBtn = document.getElementById('clearJsonBtn');
+  var jsonStatusEl = document.getElementById('jsonStatus');
   var importSlidesBtn = document.getElementById('importSlidesBtn');
 
   // Test DOM
@@ -2831,7 +3111,7 @@
 
     var metaHtml =
       '<div class="slide-meta">' +
-        '<span class="concept-pill">' + escapeHtml(item.conceptTitle) + '</span>' +
+        (slide.builder ? '' : '<span class="concept-pill">' + escapeHtml(item.conceptTitle) + '</span>') +
         '<span class="type-pill">' + escapeHtml(TYPE_LABELS[slide.type] || slide.type) + '</span>' +
         (item.isRetry ? '<span class="repeat-pill">' + (item.followUp ? 'Check' : 'Wiederholung') + '</span>' : '') +
         (item.isPretest ? '<span class="pretest-pill">Erst schätzen</span>' : '') +
@@ -2940,10 +3220,21 @@
     return section;
   }
 
+  /** Knappe Pläne der aktiven Decks – je Prüfungstermin nur einmal (Sammlung oder Deck). */
+  function tightPlans(decks, now) {
+    var seen = {}, out = [];
+    decks.forEach(function (d) {
+      var plan = computeExamPlan(d, store, now);
+      if (!plan || !plan.tooTight || seen[plan.scopeKey]) return;
+      seen[plan.scopeKey] = true;
+      out.push(plan);
+    });
+    return out;
+  }
+
   function tightNotesHtml() {
-    return getFeedDecks().map(function (d) {
-      var plan = computeExamPlan(d, store, Date.now());
-      return plan && plan.tooTight ? '<div class="tight-note"><strong>' + escapeHtml(d.title) + ':</strong> ' + escapeHtml(describeExamPlan(plan)) + '</div>' : '';
+    return tightPlans(getFeedDecks(), Date.now()).map(function (plan) {
+      return '<div class="tight-note"><strong>' + escapeHtml(plan.label) + ':</strong> ' + escapeHtml(describeExamPlan(plan)) + '</div>';
     }).join('');
   }
 
@@ -3431,7 +3722,7 @@
             guess: false
           };
           if (sl.type === 'tap_choice') {
-            var sh = shuffleChoiceOptions(sl.options, sl.correct_index, Math.random);
+            var sh = shuffleForSlide(store, sl, Math.random);
             item.displayOptions = sh.displayOptions;
             item.displayCorrectIndex = sh.displayCorrectIndex;
           }
@@ -3524,14 +3815,8 @@
 
   /** B5: Wird die Zeit zu knapp, sagt die App das offen. */
   function announceTightPlans(decks) {
-    var now = Date.now();
-    for (var i = 0; i < decks.length; i++) {
-      var plan = computeExamPlan(decks[i], store, now);
-      if (plan && plan.tooTight) {
-        showToast(decks[i].title + ': ' + plan.openCount + ' Konzepte offen – Zeit wird knapp');
-        return;
-      }
-    }
+    var plans = tightPlans(decks, Date.now());
+    if (plans.length) showToast(plans[0].label + ': ' + plans[0].openCount + ' Konzepte offen – Zeit wird knapp');
   }
 
   // =========================================================================
@@ -3700,7 +3985,7 @@
 
   // NEVER preventDefault on pointerdown!
   feedViewportEl.addEventListener('pointerdown', function (e) {
-    if (isModalOpen || isCommentsOpen) return;
+    if (isModalOpen || isCommentsOpen || isEditorOpen || isActionsOpen) return;
     if (e.button !== undefined && e.button !== 0) return;
     if (feedItems.length === 0) return;
     if (e.target && e.target.closest && e.target.closest(DRAG_BLOCK_SELECTOR)) return;
@@ -3715,6 +4000,18 @@
     drag.startTime = Date.now();
     drag.axis = null;
     drag.moved = false;
+    // D: langer Druck auf eine Slide öffnet „Bearbeiten · Variante · Löschen“
+    clearTimeout(drag.longTimer);
+    drag.longFired = false;
+    var pressed = feedItems[currentIndex];
+    if (isContentItem(pressed)) {
+      drag.longTimer = setTimeout(function () {
+        if (!drag.active || drag.moved) return;
+        drag.longFired = true;
+        suppressClickUntil = Date.now() + 700;
+        openSlideActions(pressed);
+      }, LONG_PRESS_MS);
+    }
   });
 
   feedViewportEl.addEventListener('pointermove', function (e) {
@@ -3727,6 +4024,7 @@
     if (!drag.axis) {
       if (Math.abs(dx) <= 8 && Math.abs(dy) <= 8) return;
       drag.moved = true;
+      clearTimeout(drag.longTimer);
       var curr = feedItems[currentIndex];
       var allowHoriz = curr && curr.slide.type === 'swipe' && !curr.resolved;
       drag.axis = (allowHoriz && Math.abs(dx) > Math.abs(dy) * 1.15) ? 'x' : 'y';
@@ -3785,6 +4083,12 @@
 
     drag.active = false;
     drag.axis = null;
+    clearTimeout(drag.longTimer);
+    if (drag.longFired) {
+      drag.longFired = false;
+      try { if (feedViewportEl.hasPointerCapture(drag.pointerId)) feedViewportEl.releasePointerCapture(drag.pointerId); } catch (err) {}
+      return;
+    }
     if (moved) suppressClickUntil = Date.now() + 350;
     try {
       if (feedViewportEl.hasPointerCapture(drag.pointerId)) feedViewportEl.releasePointerCapture(drag.pointerId);
@@ -3854,11 +4158,13 @@
 
   window.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') {
-      if (isModalOpen) closeModal();
-      else if (isCommentsOpen) closeComments();
+      if (isEditorOpen) { if (composerKey) closeComposer(); else closeEditor(); }
+      else if (isActionsOpen) closeSlideActions();
+      else if (isModalOpen) closeModal();
+      else if (isCommentsOpen) { if (editingNoteId) cancelEditComment(true); else closeComments(); }
       return;
     }
-    if (isModalOpen || isCommentsOpen) return;
+    if (isModalOpen || isCommentsOpen || isEditorOpen || isActionsOpen) return;
     var tag = document.activeElement ? document.activeElement.tagName : '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -3995,12 +4301,71 @@
     tab.addEventListener('click', function () { buildFeed(tab.dataset.mode, false); });
   });
 
-  function renderComments() {
+  // ---- Kommentare (v9): weich ein-/ausklappen, Senden mit Animation, Tastatur bleibt offen, Bearbeiten ----
+  var commentsSheetEl = commentsOverlayEl.querySelector('.drawer-sheet');
+  var commentEditBarEl = document.getElementById('commentEditBar');
+  var commentEditCancelBtn = document.getElementById('commentEditCancelBtn');
+  var commentSendBtn = document.getElementById('commentSendBtn');
+  var editingNoteId = null;
+  var lastChangedNoteId = null;
+  var commentsCloseTimer = null;
+  var COMMENTS_CLOSE_MS = 400;
+
+  /** Eigene Notiz anlegen (rein, testbar). */
+  function addUserComment(targetStore, slideId, text, now) {
+    var t = String(text == null ? '' : text).trim();
+    if (!t || !slideId) return null;
+    if (!targetStore.userComments || typeof targetStore.userComments !== 'object') targetStore.userComments = {};
+    if (!Array.isArray(targetStore.userComments[slideId])) targetStore.userComments[slideId] = [];
+    var note = { id: generateUUID(), author: '@du', text: t, createdAt: now || Date.now() };
+    targetStore.userComments[slideId].push(note);
+    return note;
+  }
+
+  /** Eigene Notiz ändern; merkt sich, wann sie bearbeitet wurde. */
+  function editUserComment(targetStore, slideId, noteId, text, now) {
+    var t = String(text == null ? '' : text).trim();
+    var list = targetStore.userComments && targetStore.userComments[slideId];
+    if (!t || !Array.isArray(list)) return null;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === noteId) {
+        if (list[i].text !== t) {
+          list[i].text = t;
+          list[i].editedAt = now || Date.now();
+        }
+        return list[i];
+      }
+    }
+    return null;
+  }
+
+  function deleteUserComment(targetStore, slideId, noteId) {
+    var list = targetStore.userComments && targetStore.userComments[slideId];
+    if (!Array.isArray(list)) return false;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === noteId) {
+        list.splice(i, 1);
+        if (list.length === 0) delete targetStore.userComments[slideId];
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function currentCommentSlide() {
     var curr = feedItems[currentIndex];
-    if (!curr || !curr.slide) return;
-    var slide = curr.slide;
+    return curr && curr.slide ? curr.slide : null;
+  }
+
+  function renderComments() {
+    var slide = currentCommentSlide();
+    if (!slide) return;
     var aiList = Array.isArray(slide.comments) ? slide.comments : [];
     var userList = Array.isArray(store.userComments[slide.id]) ? store.userComments[slide.id] : [];
+    // ältere Notizen ohne ID nachrüsten, damit Bearbeiten/Löschen eindeutig ist
+    var patched = false;
+    userList.forEach(function (n) { if (!n.id) { n.id = generateUUID(); patched = true; } });
+    if (patched) saveStore(store, STORE_KEY);
     var total = aiList.length + userList.length;
     commentsTitleEl.textContent = total + ' ' + (total === 1 ? 'Kommentar' : 'Kommentare');
 
@@ -4024,36 +4389,76 @@
     }
     for (var u = 0; u < userList.length; u++) {
       var note = userList[u];
+      var cls = 'comment-row' + (note.id === lastChangedNoteId ? ' is-new' : '') + (note.id === editingNoteId ? ' is-being-edited' : '');
       html +=
-        '<div class="comment-row">' +
+        '<div class="' + cls + '" data-note-id="' + escapeHtml(note.id) + '">' +
           '<div class="comment-avatar is-user">D</div>' +
           '<div class="comment-content">' +
             '<div class="comment-meta">' +
-              '<span class="comment-author">' + escapeHtml(note.author || '@du') + '</span>' +
-              '<button type="button" class="comment-del-btn" data-del-note="' + u + '">Löschen</button>' +
+              '<span class="comment-author">' + escapeHtml(note.author || '@du') +
+                (note.editedAt ? '<span class="comment-edited">· bearbeitet</span>' : '') +
+              '</span>' +
+              '<span class="comment-actions">' +
+                '<button type="button" class="comment-edit-btn" data-edit-note="' + escapeHtml(note.id) + '">Bearbeiten</button>' +
+                '<button type="button" class="comment-del-btn" data-del-note="' + escapeHtml(note.id) + '">Löschen</button>' +
+              '</span>' +
             '</div>' +
             '<p class="comment-text">' + escapeHtml(note.text) + '</p>' +
           '</div>' +
         '</div>';
     }
     commentsListEl.innerHTML = html;
+    lastChangedNoteId = null;
+  }
+
+  function setEditMode(noteId) {
+    editingNoteId = noteId || null;
+    commentFormEl.classList.toggle('is-editing', Boolean(editingNoteId));
+    commentEditBarEl.hidden = !editingNoteId;
+    commentSendBtn.setAttribute('aria-label', editingNoteId ? 'Änderung speichern' : 'Notiz senden');
+  }
+
+  function startEditComment(noteId) {
+    var slide = currentCommentSlide();
+    var list = slide && store.userComments[slide.id];
+    if (!Array.isArray(list)) return;
+    var note = list.filter(function (n) { return n.id === noteId; })[0];
+    if (!note) return;
+    setEditMode(noteId);
+    commentInputEl.value = note.text;
+    renderComments();
+    commentInputEl.focus();
+    try { commentInputEl.setSelectionRange(note.text.length, note.text.length); } catch (err) {}
+  }
+
+  function cancelEditComment(keepFocus) {
+    if (!editingNoteId) return;
+    setEditMode(null);
+    commentInputEl.value = '';
+    renderComments();
+    if (keepFocus) commentInputEl.focus();
   }
 
   commentsListEl.addEventListener('click', function (e) {
+    var slide = currentCommentSlide();
+    if (!slide) return;
+    var editBtn = e.target.closest('[data-edit-note]');
+    if (editBtn) {
+      startEditComment(editBtn.dataset.editNote);
+      return;
+    }
     var delBtn = e.target.closest('[data-del-note]');
     if (!delBtn) return;
-    var curr = feedItems[currentIndex];
-    if (!curr || !curr.slide) return;
-    var idx = Number(delBtn.dataset.delNote);
-    var list = store.userComments[curr.slide.id];
-    if (Array.isArray(list) && idx >= 0 && idx < list.length) {
-      list.splice(idx, 1);
-      if (list.length === 0) delete store.userComments[curr.slide.id];
+    var id = delBtn.dataset.delNote;
+    if (deleteUserComment(store, slide.id, id)) {
+      if (editingNoteId === id) { setEditMode(null); commentInputEl.value = ''; }
       saveStore(store, STORE_KEY);
       renderComments();
       syncActionRail();
     }
   });
+  commentEditCancelBtn.addEventListener('pointerdown', function (e) { e.preventDefault(); });
+  commentEditCancelBtn.addEventListener('click', function () { cancelEditComment(true); });
 
   function openCommentsForItem(item) {
     if (!isContentItem(item)) return false;
@@ -4061,42 +4466,1030 @@
       showToast(SELF_RATED_TYPES[item.slide.type] ? 'Erst aufdecken, dann Kommentare ansehen.' : 'Erst antworten, dann Kommentare ansehen.');
       return false;
     }
+    clearTimeout(commentsCloseTimer);
     isCommentsOpen = true;
+    setEditMode(null);
+    commentInputEl.value = '';
     renderComments();
+    commentsSheetEl.classList.remove('is-dragging');
+    commentsSheetEl.style.transform = '';
+    commentsOverlayEl.style.opacity = '';
     commentsOverlayEl.classList.remove('is-hidden');
+    // Startzustand festschreiben, damit das Hereingleiten als Übergang läuft
+    void commentsOverlayEl.offsetWidth;
+    commentsOverlayEl.classList.add('is-open');
     return true;
   }
 
+  /** Gleitet weich hinaus – auch aus einer halb heruntergezogenen Position heraus. */
   function closeComments() {
+    if (commentsOverlayEl.classList.contains('is-hidden')) { isCommentsOpen = false; return; }
     isCommentsOpen = false;
-    commentsOverlayEl.classList.add('is-hidden');
+    if (editingNoteId) { setEditMode(null); commentInputEl.value = ''; }
     commentInputEl.blur();
+    commentsSheetEl.classList.remove('is-dragging');
+    commentsOverlayEl.style.transition = '';
+    commentsSheetEl.style.transform = '';
+    commentsOverlayEl.style.opacity = '';
+    commentsOverlayEl.classList.remove('is-open');
+    clearTimeout(commentsCloseTimer);
+    commentsCloseTimer = setTimeout(function () {
+      if (!isCommentsOpen) commentsOverlayEl.classList.add('is-hidden');
+    }, reducedMotion ? 0 : COMMENTS_CLOSE_MS);
   }
 
   railCommentBtn.addEventListener('click', function () { openCommentsForItem(feedItems[currentIndex]); });
   closeCommentsBtn.addEventListener('click', closeComments);
   commentsOverlayEl.addEventListener('click', function (e) { if (e.target === commentsOverlayEl) closeComments(); });
 
-  var drawerStartY = null;
-  drawerHandleEl.addEventListener('pointerdown', function (e) { drawerStartY = e.clientY; });
-  drawerHandleEl.addEventListener('pointerup', function (e) {
-    if (drawerStartY !== null && e.clientY - drawerStartY > 44) closeComments();
-    drawerStartY = null;
+  // Am Griff herunterziehen: das Blatt folgt dem Finger, Loslassen entscheidet (weit/schnell = schließen)
+  var sheetDrag = null;
+  drawerHandleEl.addEventListener('pointerdown', function (e) {
+    if (e.target.closest('button')) return;
+    sheetDrag = { startY: e.clientY, dy: 0, t: Date.now(), id: e.pointerId };
+    try { drawerHandleEl.setPointerCapture(e.pointerId); } catch (err) {}
+    commentsSheetEl.classList.add('is-dragging');
+    commentsOverlayEl.style.transition = 'none';
   });
+  drawerHandleEl.addEventListener('pointermove', function (e) {
+    if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+    var raw = e.clientY - sheetDrag.startY;
+    sheetDrag.dy = raw > 0 ? raw : raw * 0.15;
+    commentsSheetEl.style.transform = 'translate3d(0,' + sheetDrag.dy.toFixed(1) + 'px,0)';
+    var h = commentsSheetEl.offsetHeight || 400;
+    commentsOverlayEl.style.opacity = String(Math.max(0.35, 1 - Math.max(0, sheetDrag.dy) / h));
+  });
+  function endSheetDrag(e) {
+    if (!sheetDrag || (e && e.pointerId !== sheetDrag.id)) return;
+    var d = sheetDrag;
+    sheetDrag = null;
+    try { drawerHandleEl.releasePointerCapture(d.id); } catch (err) {}
+    var vel = d.dy / Math.max(1, Date.now() - d.t);
+    var h = commentsSheetEl.offsetHeight || 400;
+    if (d.dy > Math.max(90, h * 0.25) || (d.dy > 30 && vel > 0.6)) {
+      closeComments();
+    } else {
+      commentsSheetEl.classList.remove('is-dragging');
+      commentsOverlayEl.style.transition = '';
+      commentsSheetEl.style.transform = '';
+      commentsOverlayEl.style.opacity = '';
+    }
+  }
+  drawerHandleEl.addEventListener('pointerup', endSheetDrag);
+  drawerHandleEl.addEventListener('pointercancel', endSheetDrag);
+
+  function playSendAnimation() {
+    if (reducedMotion) return;
+    commentSendBtn.classList.remove('is-sending');
+    void commentSendBtn.offsetWidth;
+    commentSendBtn.classList.add('is-sending');
+    setTimeout(function () { commentSendBtn.classList.remove('is-sending'); }, 600);
+  }
+
+  // Tastatur bleibt offen: Der Senden-Knopf nimmt dem Eingabefeld nie den Fokus
+  commentSendBtn.addEventListener('pointerdown', function (e) { e.preventDefault(); });
+  commentSendBtn.addEventListener('mousedown', function (e) { e.preventDefault(); });
 
   commentFormEl.addEventListener('submit', function (e) {
     e.preventDefault();
-    var curr = feedItems[currentIndex];
-    if (!curr || !curr.slide) return;
+    var slide = currentCommentSlide();
+    if (!slide) return;
     var text = commentInputEl.value.trim();
-    if (!text) return;
-    if (!Array.isArray(store.userComments[curr.slide.id])) store.userComments[curr.slide.id] = [];
-    store.userComments[curr.slide.id].push({ id: generateUUID(), author: '@du', text: text, createdAt: Date.now() });
+    if (!text) { commentInputEl.focus(); return; }
+    var wasEdit = Boolean(editingNoteId);
+    var note = wasEdit
+      ? editUserComment(store, slide.id, editingNoteId, text, Date.now())
+      : addUserComment(store, slide.id, text, Date.now());
+    if (!note) return;
     saveStore(store, STORE_KEY);
     commentInputEl.value = '';
+    editingNoteId = null;
+    commentEditBarEl.hidden = true;
+    commentSendBtn.setAttribute('aria-label', 'Notiz senden');
+    lastChangedNoteId = note.id;
     renderComments();
     syncActionRail();
-    commentsListEl.scrollTop = commentsListEl.scrollHeight;
+    playSendAnimation();
+    // nach dem Bearbeiten kurz den Haken zeigen, dann wieder den Papierflieger
+    setTimeout(function () { if (!editingNoteId) commentFormEl.classList.remove('is-editing'); }, wasEdit && !reducedMotion ? 450 : 0);
+    var row = commentsListEl.querySelector('[data-note-id="' + note.id + '"]');
+    if (row && wasEdit) row.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+    else commentsListEl.scrollTo({ top: commentsListEl.scrollHeight, behavior: reducedMotion ? 'auto' : 'smooth' });
+    commentInputEl.focus();
+  });
+
+  // =========================================================================
+  // 12b. KARTEN SELBST BAUEN (A) & IM FEED BEARBEITEN (D)
+  // =========================================================================
+  var LONG_PRESS_MS = 550;
+  var MAX_WRONGS = 3;
+  var isEditorOpen = false;
+  var isActionsOpen = false;
+
+  function cleanText(v) { return String(v == null ? '' : v).replace(/\s+/g, ' ').trim(); }
+
+  function shortTitle(q) {
+    var t = cleanText(q);
+    return t.length > 60 ? t.slice(0, 57) + '…' : t;
+  }
+
+  function findConceptInDeck(deck, conceptId) {
+    var cs = (deck && deck.concepts) || [];
+    for (var i = 0; i < cs.length; i++) if (cs[i].id === conceptId) return cs[i];
+    return null;
+  }
+
+  function normalizeCard(card) {
+    var c = card || {};
+    return {
+      question: cleanText(c.question),
+      answer: cleanText(c.answer),
+      wrongs: (Array.isArray(c.wrongs) ? c.wrongs : []).map(cleanText).filter(Boolean).slice(0, MAX_WRONGS),
+      explanation: cleanText(c.explanation),
+      falseClaim: cleanText(c.falseClaim),
+      wrongPhrase: cleanText(c.wrongPhrase),
+      wrongOccurrence: (typeof c.wrongOccurrence === 'number' && c.wrongOccurrence >= 1) ? Math.floor(c.wrongOccurrence) : 1
+    };
+  }
+
+  /** Antworten anderer selbst gebauter Karten im Deck – als falsche Optionen, wenn keine eingetragen sind. */
+  function autoDistractors(deck, excludeConceptId, answer, n) {
+    var out = [], seen = {};
+    seen[cleanText(answer).toLowerCase()] = true;
+    ((deck && deck.concepts) || []).forEach(function (c) {
+      if (c.id === excludeConceptId || !c.card) return;
+      var a = cleanText(c.card.answer);
+      var k = a.toLowerCase();
+      if (a && !seen[k]) { seen[k] = true; out.push(a); }
+    });
+    return out.slice(0, n);
+  }
+
+  function validateCard(card, deck, conceptId) {
+    var c = normalizeCard(card);
+    var errors = [];
+    if (!c.question) errors.push('Bitte eine Frage eintragen.');
+    if (!c.answer) errors.push('Bitte die richtige Antwort eintragen.');
+    if (c.answer && c.wrongs.filter(function (w) { return w.toLowerCase() !== c.answer.toLowerCase(); }).length === 0 &&
+        autoDistractors(deck, conceptId, c.answer, 1).length === 0) {
+      errors.push('Bitte mindestens eine falsche Antwort eintragen – im Deck gibt es noch keine anderen Karten, aus denen die App welche nehmen kann.');
+    }
+    if (c.falseClaim && c.wrongPhrase && countPhraseOccurrences(c.falseClaim, c.wrongPhrase) === 0) {
+      errors.push('Die markierte falsche Stelle passt nicht mehr zum Satz – bitte neu antippen.');
+    }
+    return errors;
+  }
+
+  /**
+   * A: Aus einer Karte (Frage, Antwort, falsche Antworten, Erklärung, falsche Behauptung) werden die Slides
+   * eines Konzepts. Rollen: info, choice, recall, claim, scan. Gleiche Rolle behält beim Bearbeiten ihre ID,
+   * damit Kommentare und „zuletzt gesehen“ erhalten bleiben.
+   */
+  function buildCardSlides(card, deck, conceptId, existing, opts) {
+    var o = opts || {};
+    var c = normalizeCard(card);
+    var byRole = {};
+    (existing || []).forEach(function (s) { if (s.role) byRole[s.role] = s; });
+    var deckId = deck ? deck.id : 'deck';
+    var prefix = o.rolePrefix || '';
+    function make(role, fields) {
+      var key = prefix + role;
+      var prev = byRole[key];
+      return Object.assign({
+        id: prev ? prev.id : deckId + '::s::' + generateUUID(),
+        sourceId: 'eigen-' + key,
+        conceptId: conceptId,
+        role: key,
+        builder: o.markBuilder !== false,
+        sourceRef: '',
+        comments: []
+      }, fields);
+    }
+    var wrongs = c.wrongs.filter(function (w) { return w.toLowerCase() !== c.answer.toLowerCase(); });
+    var auto = false;
+    if (wrongs.length === 0) { wrongs = autoDistractors(deck, conceptId, c.answer, 2); auto = true; }
+    var fix = c.explanation || ('Richtig: ' + c.answer);
+    var slides = [];
+    if (o.withInfo !== false) slides.push(make('info', { type: 'info', text: c.answer, subtext: c.explanation }));
+    slides.push(make('choice', { type: 'tap_choice', text: c.question, options: [c.answer].concat(wrongs.slice(0, MAX_WRONGS)), correct_index: 0, fix: fix, autoDistractors: auto }));
+    slides.push(make('recall', { type: 'recall', prompt: c.question, answer: c.answer, keypoints: c.explanation ? [c.explanation] : [] }));
+    if (c.falseClaim) {
+      slides.push(make('claim', { type: 'swipe', text: c.falseClaim, is_bullshit: true, fix: fix }));
+      if (c.wrongPhrase && countPhraseOccurrences(c.falseClaim, c.wrongPhrase) > 0) {
+        var occ = Math.min(c.wrongOccurrence, countPhraseOccurrences(c.falseClaim, c.wrongPhrase));
+        slides.push(make('scan', { type: 'tap_error', text: c.falseClaim, wrong_phrase: c.wrongPhrase, wrong_occurrence: occ, fix: fix }));
+      }
+    }
+    return slides;
+  }
+
+  /** Vergisst alles, was an Slide-IDs hängt (Kommentare, gesehen, Reihenfolgen). */
+  function forgetSlides(targetStore, ids) {
+    ids.forEach(function (id) {
+      if (targetStore.userComments) delete targetStore.userComments[id];
+      if (targetStore.slideSeenAt) delete targetStore.slideSeenAt[id];
+      if (targetStore.choiceOrders) delete targetStore.choiceOrders[id];
+    });
+  }
+
+  function createOwnDeck(targetStore, title, collectionId) {
+    var deck = {
+      id: generateUUID(),
+      title: cleanText(title) || 'Eigene Karten',
+      examDate: null,
+      inFeed: true,
+      collectionId: collectionId && findCollection(targetStore, collectionId) ? collectionId : null,
+      createdAt: Date.now(),
+      concepts: []
+    };
+    targetStore.decks.push(deck);
+    return deck;
+  }
+
+  /** Legt eine Karte als neues Konzept an oder aktualisiert eine bestehende (Lernstand bleibt erhalten). */
+  function saveCardToStore(targetStore, deck, card, conceptId) {
+    var clean = normalizeCard(card);
+    var concept = conceptId ? findConceptInDeck(deck, conceptId) : null;
+    if (!concept) {
+      concept = {
+        id: deck.id + '::c::' + generateUUID(),
+        sourceId: 'eigen-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+        title: shortTitle(clean.question),
+        sourceRef: '',
+        builder: true,
+        card: clean,
+        slides: []
+      };
+      concept.slides = buildCardSlides(clean, deck, concept.id, [], {});
+      deck.concepts.push(concept);
+      ensureConceptState(targetStore, concept.id);
+      return { concept: concept, created: true, removed: [] };
+    }
+    var next = buildCardSlides(clean, deck, concept.id, concept.slides, {});
+    var keep = {};
+    next.forEach(function (s) { keep[s.id] = true; });
+    var removed = concept.slides.filter(function (s) { return !keep[s.id]; }).map(function (s) { return s.id; });
+    forgetSlides(targetStore, removed);
+    concept.slides = next;
+    concept.card = clean;
+    concept.title = shortTitle(clean.question);
+    return { concept: concept, created: false, removed: removed };
+  }
+
+  /** D: Neue Variante (Quiz + Abruf, ggf. Bullshit-Check/Fehler-Scan) für ein bestehendes Konzept. */
+  function addVariantToConcept(targetStore, deck, concept, card) {
+    var hasInfo = concept.slides.some(function (s) { return s.type === 'info'; });
+    var slides = buildCardSlides(card, deck, concept.id, [], {
+      withInfo: !hasInfo,
+      rolePrefix: 'v' + Date.now().toString(36) + '-',
+      markBuilder: Boolean(concept.builder)
+    });
+    concept.slides = concept.slides.concat(slides);
+    return slides;
+  }
+
+  function removeConceptFromStore(targetStore, deck, conceptId) {
+    var concept = findConceptInDeck(deck, conceptId);
+    if (!concept) return false;
+    deck.concepts.splice(deck.concepts.indexOf(concept), 1);
+    forgetSlides(targetStore, concept.slides.map(function (s) { return s.id; }));
+    if (targetStore.conceptStates) delete targetStore.conceptStates[conceptId];
+    targetStore.attempts = (targetStore.attempts || []).filter(function (a) { return a.conceptId !== conceptId; });
+    Object.keys(targetStore.savedRetries || {}).forEach(function (k) {
+      if (Array.isArray(targetStore.savedRetries[k])) {
+        targetStore.savedRetries[k] = targetStore.savedRetries[k].filter(function (r) { return r.conceptId !== conceptId; });
+      }
+    });
+    return true;
+  }
+
+  /** Löscht eine Slide; ist danach nichts mehr übrig (oder ist es eine eigene Karte), geht das ganze Konzept. */
+  function deleteSlideFromStore(targetStore, deck, conceptId, slideId) {
+    var concept = findConceptInDeck(deck, conceptId);
+    if (!concept) return null;
+    if (concept.builder) return { conceptRemoved: removeConceptFromStore(targetStore, deck, conceptId) };
+    var idx = -1;
+    for (var i = 0; i < concept.slides.length; i++) if (concept.slides[i].id === slideId) idx = i;
+    if (idx === -1) return null;
+    concept.slides.splice(idx, 1);
+    forgetSlides(targetStore, [slideId]);
+    if (concept.slides.length === 0) return { conceptRemoved: removeConceptFromStore(targetStore, deck, conceptId) };
+    return { conceptRemoved: false };
+  }
+
+  function splitLines(v) {
+    return String(v == null ? '' : v).split(/\n+/).map(cleanText).filter(Boolean);
+  }
+
+  /** D: Eine Slide direkt bearbeiten. Liefert Fehlermeldungen; ohne Fehler ist die Slide aktualisiert. */
+  function applySlideEdit(slide, v) {
+    var errors = [];
+    function req(val, label) { var t = cleanText(val); if (!t) errors.push(label + ' fehlt.'); return t; }
+    var next = {};
+    if (slide.type === 'info') {
+      next.text = req(v.text, 'Die Kernaussage');
+      next.subtext = cleanText(v.subtext);
+    } else if (slide.type === 'swipe') {
+      next.text = req(v.text, 'Die Aussage');
+      next.is_bullshit = Boolean(v.is_bullshit);
+      next.fix = cleanText(v.fix);
+    } else if (slide.type === 'tap_choice') {
+      next.text = req(v.text, 'Die Frage');
+      var correct = req(v.answer, 'Die richtige Antwort');
+      var wrongs = (v.wrongs || []).map(cleanText).filter(function (w) { return w && w.toLowerCase() !== correct.toLowerCase(); });
+      if (correct && wrongs.length === 0) errors.push('Mindestens eine falsche Antwort ist nötig.');
+      next.options = [correct].concat(wrongs.slice(0, 5));
+      next.correct_index = 0;
+      next.fix = cleanText(v.fix);
+    } else if (slide.type === 'tap_error') {
+      next.text = req(v.text, 'Der Satz');
+      next.wrong_phrase = req(v.wrong_phrase, 'Die falsche Stelle (im Satz antippen)');
+      var n = next.text && next.wrong_phrase ? countPhraseOccurrences(next.text, next.wrong_phrase) : 0;
+      if (next.text && next.wrong_phrase && n === 0) errors.push('Die falsche Stelle kommt im Satz nicht vor.');
+      next.wrong_occurrence = Math.max(1, Math.min(n || 1, Number(v.wrong_occurrence) || 1));
+      next.fix = cleanText(v.fix);
+    } else if (slide.type === 'recall') {
+      next.prompt = req(v.prompt, 'Die Frage');
+      next.answer = req(v.answer, 'Die Antwort');
+      next.keypoints = splitLines(v.keypoints);
+    } else if (slide.type === 'exam_task') {
+      next.task = req(v.task, 'Die Aufgabe');
+      next.solution = String(v.solution == null ? '' : v.solution).trim();
+      if (!next.solution) errors.push('Die Musterlösung fehlt.');
+      next.rubric = splitLines(v.rubric);
+    } else {
+      errors.push('Diese Slide lässt sich nicht bearbeiten.');
+    }
+    if (errors.length) return errors;
+    Object.keys(next).forEach(function (k) { slide[k] = next[k]; });
+    return [];
+  }
+
+  /** Neue Konzepte während einer laufenden Sitzung bekannt machen – ohne den Feed neu zu starten. */
+  FeedSelector.prototype.registerConcept = function (concept, deck) {
+    if (!concept || !deck || this.decks.indexOf(deck) === -1) return false;
+    if (this.deck !== deck && this.deck.concepts.indexOf(concept) === -1) this.deck.concepts.push(concept);
+    this.conceptDeck[concept.id] = deck;
+    return true;
+  };
+
+  // ---- Wortauswahl für die falsche Stelle (Fehler-Scan) -------------------------------
+  /** Auswahl = zusammenhängender Bereich von Wörtern; liefert Phrase und welches Vorkommen gemeint ist. */
+  function phraseFromSelection(text, sel) {
+    if (!sel || sel.start < 0) return { phrase: '', occurrence: 1 };
+    var tk = tokenizeSentence(text);
+    if (sel.end >= tk.words.length) return { phrase: '', occurrence: 1 };
+    var fromPart = tk.words[sel.start].partIdx, toPart = tk.words[sel.end].partIdx;
+    var phrase = tk.parts.slice(fromPart, toPart + 1).join('').replace(/^[^\wÄÖÜäöüß]+|[^\wÄÖÜäöüß]+$/g, '');
+    var pw = phrase.split(/\s+/).map(normalizeWord).filter(Boolean);
+    var starts = phraseMatchStarts(tk.words, pw);
+    var occ = starts.indexOf(sel.start) + 1;
+    return { phrase: phrase, occurrence: occ > 0 ? occ : 1 };
+  }
+
+  function selectionFromPhrase(text, phrase, occurrence) {
+    var tk = tokenizeSentence(text);
+    var pw = String(phrase || '').split(/\s+/).map(normalizeWord).filter(Boolean);
+    if (!pw.length) return { start: -1, end: -1 };
+    var starts = phraseMatchStarts(tk.words, pw);
+    var st = starts[(occurrence || 1) - 1];
+    return st === undefined ? { start: -1, end: -1 } : { start: st, end: st + pw.length - 1 };
+  }
+
+  /** Tippen auf ein Wort: erweitert den Bereich an den Rändern, verkleinert ihn am Rand, sonst neuer Bereich. */
+  function toggleWordSelection(sel, i) {
+    if (!sel || sel.start < 0) return { start: i, end: i };
+    if (i === sel.start && i === sel.end) return { start: -1, end: -1 };
+    if (i === sel.start) return { start: i + 1, end: sel.end };
+    if (i === sel.end) return { start: sel.start, end: i - 1 };
+    if (i === sel.start - 1) return { start: i, end: sel.end };
+    if (i === sel.end + 1) return { start: sel.start, end: i };
+    return { start: i, end: i };
+  }
+
+  // ---- Editor im Feed-Look -------------------------------------------------------------
+  var editorOverlayEl = document.getElementById('editorOverlay');
+  var editorCardEl = document.getElementById('editorCard');
+  var editorScrollEl = document.getElementById('editorScroll');
+  var editorSaveBtn = document.getElementById('editorSaveBtn');
+  var editorSaveNextBtn = document.getElementById('editorSaveNextBtn');
+  var editorCancelBtn = document.getElementById('editorCancelBtn');
+  var actionsOverlayEl = document.getElementById('slideActionsOverlay');
+  var actionsTitleEl = document.getElementById('slideActionsTitle');
+  var actionsListEl = document.getElementById('slideActionsList');
+  var editorState = null;
+  var actionsItem = null;
+  var actionsConfirmDelete = false;
+  var editorCloseTimer = null;
+  var actionsCloseTimer = null;
+
+  function edVal(id) { var el = document.getElementById(id); return el ? el.value : ''; }
+
+  function defaultOwnDeckId() {
+    var own = store.decks.filter(function (d) { return /^Eigene Karten/.test(d.title); });
+    return own.length ? own[own.length - 1].id : '__NEW__';
+  }
+
+  function deckSelectHtml(selectedId) {
+    return '<select id="edDeck" class="ed-deck-select" aria-label="In welches Deck">' +
+      '<option value="__NEW__"' + (selectedId === '__NEW__' ? ' selected' : '') + '>Neues Deck „Eigene Karten“</option>' +
+      store.decks.map(function (d) {
+        return '<option value="' + escapeHtml(d.id) + '"' + (d.id === selectedId ? ' selected' : '') + '>' + escapeHtml(d.title) + '</option>';
+      }).join('') +
+    '</select>';
+  }
+
+  /**
+   * Felder des Editors als Datenmodell. kind bestimmt das Aussehen der Kachel (wie auf der späteren Slide),
+   * multiline erlaubt Zeilenumbrüche im Schreibfeld, after hängt Wortauswahl oder Stimmt/Bullshit an.
+   */
+  function editorFieldDefs() {
+    var st = editorState;
+    if (!st) return [];
+    if (st.mode !== 'slide') {
+      return [
+        { key: 'question', label: 'Frage', ph: 'Deine Frage …', kind: 'headline' },
+        { key: 'answer', label: 'Richtige Antwort', ph: 'Die richtige Antwort', kind: 'correct', section: 'Richtige Antwort' },
+        { key: 'wrong0', label: 'Falsche Antwort 1', ph: 'Falsche Antwort 1', kind: 'option', section: 'Falsche Antworten', hint: 'optional – sonst nimmt die App Antworten deiner anderen Karten' },
+        { key: 'wrong1', label: 'Falsche Antwort 2', ph: 'Falsche Antwort 2', kind: 'option' },
+        { key: 'wrong2', label: 'Falsche Antwort 3', ph: 'Falsche Antwort 3', kind: 'option' },
+        { key: 'explanation', label: 'Erklärung', ph: 'Warum ist das so? (1–2 Sätze)', kind: 'body', section: 'Erklärung', hint: 'erscheint nach der Antwort als Auflösung' },
+        { key: 'falseClaim', label: 'Falsche Behauptung', ph: 'Ein typischer Irrtum zum Thema …', kind: 'body', section: 'Falsche Behauptung', hint: 'für Bullshit-Check und Fehler-Scan', hidden: !st.showClaim, after: 'words' }
+      ];
+    }
+    var t = st.slide.type;
+    if (t === 'info') return [
+      { key: 'text', label: 'Kernaussage', ph: 'Kernaussage', kind: 'headline' },
+      { key: 'subtext', label: 'Erklärung', ph: 'Erklärung', kind: 'body', section: 'Erklärung' }];
+    if (t === 'swipe') return [
+      { key: 'text', label: 'Aussage', ph: 'Aussage', kind: 'headline', after: 'truth' },
+      { key: 'fix', label: 'Auflösung', ph: 'Auflösung', kind: 'body', section: 'Auflösung' }];
+    if (t === 'tap_choice') {
+      var defs = [
+        { key: 'text', label: 'Frage', ph: 'Frage', kind: 'headline' },
+        { key: 'answer', label: 'Richtige Antwort', ph: 'Richtige Antwort', kind: 'correct', section: 'Richtige Antwort' }];
+      for (var i = 0; i < st.wrongSlots; i++) {
+        defs.push({ key: 'wrong' + i, label: 'Falsche Antwort ' + (i + 1), ph: 'Falsche Antwort ' + (i + 1), kind: 'option', section: i === 0 ? 'Falsche Antworten' : '' });
+      }
+      defs.push({ key: 'fix', label: 'Erklärung', ph: 'Erklärung', kind: 'body', section: 'Erklärung' });
+      return defs;
+    }
+    if (t === 'tap_error') return [
+      { key: 'text', label: 'Satz mit einer falschen Stelle', ph: 'Satz mit einer falschen Stelle', kind: 'headline', after: 'words' },
+      { key: 'fix', label: 'Auflösung', ph: 'Auflösung', kind: 'body', section: 'Auflösung' }];
+    if (t === 'recall') return [
+      { key: 'prompt', label: 'Frage', ph: 'Frage', kind: 'headline' },
+      { key: 'answerText', label: 'Musterantwort', ph: 'Musterantwort', kind: 'body', section: 'Musterantwort' },
+      { key: 'keypoints', label: 'Kernpunkte', ph: 'Ein Kernpunkt je Zeile', kind: 'body', section: 'Kernpunkte', hint: 'eine Zeile je Punkt', multiline: true }];
+    if (t === 'exam_task') return [
+      { key: 'task', label: 'Aufgabe', ph: 'Aufgabe', kind: 'headline' },
+      { key: 'solution', label: 'Musterlösung', ph: 'Musterlösung', kind: 'body', section: 'Musterlösung', multiline: true },
+      { key: 'rubric', label: 'Bewertungspunkte', ph: 'Ein Punkt je Zeile', kind: 'body', section: 'Bewertungspunkte', hint: 'eine Zeile je Punkt', multiline: true }];
+    return [];
+  }
+
+  function fieldsFromState(st) {
+    var f = {};
+    if (st.mode !== 'slide') {
+      var c = st.card || {};
+      var w = c.wrongs || [];
+      f = { question: c.question || '', answer: c.answer || '', wrong0: w[0] || '', wrong1: w[1] || '', wrong2: w[2] || '',
+        explanation: c.explanation || '', falseClaim: c.falseClaim || '' };
+      st.showClaim = Boolean(c.falseClaim);
+      return f;
+    }
+    var s = st.slide;
+    if (s.type === 'tap_choice') {
+      var opts = s.options || [];
+      var wrongs = opts.filter(function (o, i) { return i !== s.correct_index; });
+      st.wrongSlots = Math.max(MAX_WRONGS, wrongs.length);
+      f.answer = opts[s.correct_index] || '';
+      for (var i = 0; i < st.wrongSlots; i++) f['wrong' + i] = wrongs[i] || '';
+    }
+    f.text = s.text || '';
+    f.subtext = s.subtext || '';
+    f.fix = s.fix || '';
+    f.prompt = s.prompt || '';
+    f.answerText = s.type === 'recall' ? (s.answer || '') : '';
+    f.keypoints = (s.keypoints || []).join('\n');
+    f.task = s.task || '';
+    f.solution = s.solution || '';
+    f.rubric = (s.rubric || []).join('\n');
+    return f;
+  }
+
+  function slotInnerHtml(def) {
+    var v = editorState.fields[def.key] || '';
+    return v ? escapeHtml(v).replace(/\n/g, '<br>') : '<span class="ed-ph">' + escapeHtml(def.ph) + '</span>';
+  }
+
+  function slotHtml(def) {
+    var v = editorState.fields[def.key] || '';
+    var extra = '';
+    if (def.after === 'words') extra = '<span class="ed-hint">Tippe die falsche Stelle an' + (editorState.mode === 'slide' ? '' : ' (für den Fehler-Scan)') + ':</span><div id="edClaimWords" class="ed-words"></div>';
+    if (def.after === 'truth') {
+      extra = '<span class="ed-label">Die Aussage ist …</span><div class="ed-switch-row">' +
+        '<button type="button" class="pill-btn pill-btn-green ed-truth' + (!editorState.truthBullshit ? ' is-picked' : '') + '" data-truth="true">Stimmt</button>' +
+        '<button type="button" class="pill-btn pill-btn-coral ed-truth' + (editorState.truthBullshit ? ' is-picked' : '') + '" data-truth="bullshit">Bullshit</button></div>';
+    }
+    return (def.section ? '<span class="ed-label">' + escapeHtml(def.section) + (def.hint ? '<small>' + escapeHtml(def.hint) + '</small>' : '') + '</span>' : '') +
+      '<button type="button" class="ed-slot ed-slot-' + def.kind + (v ? '' : ' is-empty') + (composerKey === def.key ? ' is-active' : '') + '" data-field="' + def.key + '" aria-label="' + escapeHtml(def.label) + ' bearbeiten">' +
+        slotInnerHtml(def) +
+      '</button>' + extra;
+  }
+
+  function renderEditor() {
+    var st = editorState;
+    var title, deckHtml = '';
+    if (st.mode === 'card-new') { title = 'Neue Karte'; deckHtml = ' · ' + deckSelectHtml(st.deckId); }
+    else if (st.mode === 'card-edit') title = 'Karte bearbeiten';
+    else if (st.mode === 'variant') title = 'Neue Variante · ' + escapeHtml(st.conceptTitle || '');
+    else title = escapeHtml(TYPE_LABELS[st.slide.type] || 'Slide') + ' bearbeiten';
+    var defs = editorFieldDefs();
+    editorCardEl.innerHTML =
+      '<div class="editor-meta">' + title + deckHtml + '</div>' +
+      defs.filter(function (d) { return !d.hidden; }).map(slotHtml).join('') +
+      (st.mode !== 'slide' && !st.showClaim ? '<button type="button" id="edClaimToggle" class="ed-toggle">+ Falsche Behauptung (für Bullshit-Check und Fehler-Scan)</button>' : '') +
+      (st.mode !== 'slide' ? '<div id="edVariants" class="ed-variants"></div>' : '') +
+      '<div id="edErrors" class="ed-errors" aria-live="polite"></div>';
+    editorSaveNextBtn.hidden = st.mode !== 'card-new';
+    renderClaimWords();
+    renderVariantChips();
+  }
+
+  /** Text, aus dem die Fehlerstelle gewählt wird: falsche Behauptung (Karte) oder Satz (Fehler-Scan). */
+  function claimSourceKey() {
+    if (!editorState) return null;
+    if (editorState.mode === 'slide') return editorState.slide.type === 'tap_error' ? 'text' : null;
+    return 'falseClaim';
+  }
+
+  function renderClaimWords() {
+    var box = document.getElementById('edClaimWords');
+    var key = claimSourceKey();
+    if (!box || !key) return;
+    var tk = tokenizeSentence(editorState.fields[key] || '');
+    var sel = editorState.sel || { start: -1, end: -1 };
+    box.innerHTML = tk.words.length
+      ? tk.words.map(function (w, i) {
+          var on = sel.start >= 0 && i >= sel.start && i <= sel.end;
+          return '<button type="button" class="ed-word' + (on ? ' is-marked' : '') + '" data-word="' + i + '">' + escapeHtml(tk.parts[w.partIdx]) + '</button>';
+        }).join('')
+      : '<span class="ed-hint">Erst den Satz schreiben.</span>';
+  }
+
+  function collectCard() {
+    var f = editorState.fields;
+    var claim = editorState.showClaim ? (f.falseClaim || '') : '';
+    var ph = phraseFromSelection(claim, editorState.sel);
+    return { question: f.question, answer: f.answer, wrongs: [f.wrong0, f.wrong1, f.wrong2], explanation: f.explanation,
+      falseClaim: claim, wrongPhrase: claim ? ph.phrase : '', wrongOccurrence: ph.occurrence };
+  }
+
+  function renderVariantChips() {
+    var box = document.getElementById('edVariants');
+    if (!box || editorState.mode === 'slide') return;
+    var c = normalizeCard(collectCard());
+    var items = [
+      [editorState.mode !== 'variant' || !editorState.hasInfo, 'Erklärung', Boolean(c.answer)],
+      [true, 'Quiz', Boolean(c.question && c.answer)],
+      [true, 'Freier Abruf', Boolean(c.question && c.answer)],
+      [true, 'Bullshit-Check', Boolean(c.falseClaim)],
+      [true, 'Fehler-Scan', Boolean(c.falseClaim && c.wrongPhrase)]
+    ].filter(function (x) { return x[0]; });
+    box.innerHTML = '<span class="ed-hint">Daraus werden:</span>' + items.map(function (x) {
+      return '<span class="ed-chip' + (x[2] ? ' is-on' : '') + '">' + (x[2] ? '✓ ' : '') + x[1] + '</span>';
+    }).join('');
+  }
+
+  // ---- Schreibfeld über der Tastatur ------------------------------------------------------
+  var composerEl = document.getElementById('composer');
+  var composerInputEl = document.getElementById('composerInput');
+  var composerLabelEl = document.getElementById('composerLabel');
+  var composerStepEl = document.getElementById('composerStep');
+  var composerNextBtn = document.getElementById('composerNextBtn');
+  var composerDoneBtn = document.getElementById('composerDoneBtn');
+  var composerKey = null;
+
+  /** Höhe der eingeblendeten Tastatur aus dem sichtbaren Bereich (iOS schiebt die Seite, Android schrumpft sie). */
+  function keyboardOffset(innerH, vvHeight, vvOffsetTop) {
+    return Math.max(0, Math.round(innerH - vvHeight - vvOffsetTop));
+  }
+
+  function syncKeyboardOffset() {
+    var vv = window.visualViewport;
+    var kb = vv ? keyboardOffset(window.innerHeight, vv.height, vv.offsetTop) : 0;
+    editorOverlayEl.style.setProperty('--kb', kb + 'px');
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncKeyboardOffset);
+    window.visualViewport.addEventListener('scroll', syncKeyboardOffset);
+  }
+
+  function composerOrder() {
+    return editorFieldDefs().filter(function (d) { return !d.hidden; });
+  }
+
+  function defByKey(key) {
+    return composerOrder().filter(function (d) { return d.key === key; })[0] || null;
+  }
+
+  function autoGrowComposer() {
+    composerInputEl.style.height = 'auto';
+    composerInputEl.style.height = Math.min(composerInputEl.scrollHeight + 2, Math.round(window.innerHeight * 0.38)) + 'px';
+  }
+
+  function updateSlot(key) {
+    var def = defByKey(key);
+    var slot = editorCardEl.querySelector('[data-field="' + key + '"]');
+    if (!def || !slot) return;
+    slot.innerHTML = slotInnerHtml(def);
+    slot.classList.toggle('is-empty', !editorState.fields[key]);
+  }
+
+  function markActiveSlot() {
+    var slots = editorCardEl.querySelectorAll('[data-field]');
+    for (var i = 0; i < slots.length; i++) slots[i].classList.toggle('is-active', slots[i].dataset.field === composerKey);
+    var active = editorCardEl.querySelector('.ed-slot.is-active');
+    if (active) active.scrollIntoView({ block: 'center', behavior: reducedMotion ? 'auto' : 'smooth' });
+  }
+
+  /** Öffnet das große Schreibfeld für ein Feld; die Karte dahinter wird abgedunkelt. */
+  function openComposer(key) {
+    var order = composerOrder();
+    var idx = -1;
+    for (var i = 0; i < order.length; i++) if (order[i].key === key) idx = i;
+    if (idx === -1) return;
+    var def = order[idx];
+    var isLast = idx === order.length - 1;
+    composerKey = key;
+    composerLabelEl.textContent = def.label;
+    composerStepEl.textContent = (idx + 1) + ' / ' + order.length;
+    composerInputEl.value = editorState.fields[key] || '';
+    composerInputEl.placeholder = def.ph;
+    composerInputEl.setAttribute('enterkeyhint', def.multiline ? 'enter' : (isLast ? 'done' : 'next'));
+    composerNextBtn.textContent = isLast ? 'Fertig' : 'Weiter ›';
+    syncKeyboardOffset();
+    composerEl.classList.remove('is-hidden');
+    void composerEl.offsetWidth;
+    composerEl.classList.add('is-open');
+    autoGrowComposer();
+    composerInputEl.focus();
+    try { composerInputEl.setSelectionRange(composerInputEl.value.length, composerInputEl.value.length); } catch (err) {}
+    markActiveSlot();
+  }
+
+  function closeComposer() {
+    if (!composerKey) return;
+    composerKey = null;
+    composerEl.classList.remove('is-open');
+    composerInputEl.blur();
+    composerEl.classList.add('is-hidden');
+    markActiveSlot();
+  }
+
+  /** Weiter zum nächsten Feld – das Schreibfeld bleibt fokussiert, die Tastatur bleibt offen. */
+  function composerNext() {
+    if (!composerKey) return;
+    var order = composerOrder();
+    for (var i = 0; i < order.length; i++) {
+      if (order[i].key === composerKey) {
+        if (i + 1 < order.length) openComposer(order[i + 1].key);
+        else closeComposer();
+        return;
+      }
+    }
+    closeComposer();
+  }
+
+  composerInputEl.addEventListener('input', function () {
+    if (!composerKey || !editorState) return;
+    editorState.fields[composerKey] = composerInputEl.value;
+    if (composerKey === claimSourceKey()) {
+      // Satz geändert: Auswahl zurücksetzen, damit keine falsche Stelle stehen bleibt
+      editorState.sel = { start: -1, end: -1 };
+      renderClaimWords();
+    }
+    updateSlot(composerKey);
+    renderVariantChips();
+    autoGrowComposer();
+    var err = document.getElementById('edErrors');
+    if (err) err.textContent = '';
+  });
+  composerInputEl.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    var def = defByKey(composerKey);
+    if (def && def.multiline) return;
+    e.preventDefault();
+    composerNext();
+  });
+  // Knöpfe nehmen dem Schreibfeld nie den Fokus – so klappt die Tastatur zwischen den Feldern nicht zu
+  [composerNextBtn, composerDoneBtn].forEach(function (b) {
+    b.addEventListener('pointerdown', function (e) { e.preventDefault(); });
+    b.addEventListener('mousedown', function (e) { e.preventDefault(); });
+  });
+  composerNextBtn.addEventListener('click', composerNext);
+  composerDoneBtn.addEventListener('click', closeComposer);
+  composerEl.addEventListener('click', function (e) {
+    if (e.target.classList && e.target.classList.contains('composer-backdrop')) closeComposer();
+  });
+
+  function openEditor(state) {
+    editorState = state;
+    editorState.sel = { start: -1, end: -1 };
+    editorState.fields = fieldsFromState(editorState);
+    if (editorState.card && editorState.card.falseClaim) {
+      editorState.sel = selectionFromPhrase(editorState.card.falseClaim, editorState.card.wrongPhrase, editorState.card.wrongOccurrence);
+    } else if (editorState.mode === 'slide' && editorState.slide.type === 'tap_error') {
+      editorState.sel = selectionFromPhrase(editorState.slide.text, getWrongPhrase(editorState.slide), editorState.slide.wrong_occurrence);
+    }
+    if (editorState.mode === 'slide' && editorState.slide.type === 'swipe') editorState.truthBullshit = Boolean(editorState.slide.is_bullshit);
+    composerKey = null;
+    composerEl.classList.add('is-hidden');
+    composerEl.classList.remove('is-open');
+    renderEditor();
+    clearTimeout(editorCloseTimer);
+    isEditorOpen = true;
+    finishReading();
+    editorOverlayEl.classList.remove('is-hidden');
+    void editorOverlayEl.offsetWidth;
+    editorOverlayEl.classList.add('is-open');
+    editorScrollEl.scrollTop = 0;
+    // Neue Karte: direkt mit der Frage loslegen
+    if (state.mode === 'card-new' || state.mode === 'variant') openComposer('question');
+  }
+
+  function closeEditor() {
+    if (!isEditorOpen) return;
+    isEditorOpen = false;
+    closeComposer();
+    var active = document.activeElement;
+    if (active && editorOverlayEl.contains(active)) active.blur();
+    editorOverlayEl.classList.remove('is-open');
+    clearTimeout(editorCloseTimer);
+    editorCloseTimer = setTimeout(function () { if (!isEditorOpen) editorOverlayEl.classList.add('is-hidden'); }, reducedMotion ? 0 : 280);
+    editorState = null;
+  }
+
+  editorCardEl.addEventListener('click', function (e) {
+    var slot = e.target.closest('[data-field]');
+    if (slot) { openComposer(slot.dataset.field); return; }
+    var w = e.target.closest('[data-word]');
+    if (w) {
+      editorState.sel = toggleWordSelection(editorState.sel, Number(w.dataset.word));
+      renderClaimWords();
+      renderVariantChips();
+      return;
+    }
+    if (e.target.id === 'edClaimToggle') {
+      editorState.showClaim = true;
+      renderEditor();
+      openComposer('falseClaim');
+      return;
+    }
+    var truth = e.target.closest('[data-truth]');
+    if (truth) {
+      editorState.truthBullshit = truth.dataset.truth === 'bullshit';
+      var btns = editorCardEl.querySelectorAll('[data-truth]');
+      for (var i = 0; i < btns.length; i++) btns[i].classList.toggle('is-picked', btns[i] === truth);
+    }
+  });
+
+  function showEditorErrors(errors) {
+    var box = document.getElementById('edErrors');
+    if (box) {
+      box.innerHTML = errors.map(function (m) { return '<div>' + escapeHtml(m) + '</div>'; }).join('');
+      box.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+    }
+  }
+
+  function slideEditValues(slide) {
+    var f = editorState.fields;
+    var wrongs = [];
+    for (var i = 0; i < (editorState.wrongSlots || 0); i++) wrongs.push(f['wrong' + i]);
+    var ph = phraseFromSelection(f.text || '', editorState.sel);
+    return {
+      text: f.text, subtext: f.subtext, fix: f.fix,
+      is_bullshit: editorState.truthBullshit,
+      answer: slide.type === 'recall' ? f.answerText : f.answer, wrongs: wrongs,
+      wrong_phrase: ph.phrase, wrong_occurrence: ph.occurrence,
+      prompt: f.prompt, keypoints: f.keypoints,
+      task: f.task, solution: f.solution, rubric: f.rubric
+    };
+  }
+
+  function deckActiveInFeed(deck) {
+    return Boolean(feedSelector && feedSelector.registerConcept && getFeedDecks().indexOf(deck) !== -1);
+  }
+
+  function saveEditor(andNext) {
+    var st = editorState;
+    if (!st) return;
+    if (st.mode === 'slide') {
+      var before = JSON.stringify(st.slide);
+      var errs = applySlideEdit(st.slide, slideEditValues(st.slide));
+      if (errs.length) { showEditorErrors(errs); return; }
+      saveStore(store, STORE_KEY);
+      var item = st.item;
+      closeEditor();
+      if (before !== JSON.stringify(item.slide)) rerenderFeedItem(item, item.slide);
+      showToast('Slide gespeichert');
+      return;
+    }
+
+    var card = collectCard();
+    var deck = st.mode === 'card-new' ? (edVal('edDeck') === '__NEW__' ? null : getDeckById(edVal('edDeck'))) : getDeckById(st.deckId);
+    var errors = validateCard(card, deck, st.conceptId || null);
+    if (errors.length) { showEditorErrors(errors); return; }
+
+    if (st.mode === 'variant') {
+      var concept = findConceptInDeck(deck, st.conceptId);
+      if (!concept) { closeEditor(); return; }
+      var added = addVariantToConcept(store, deck, concept, card);
+      saveStore(store, STORE_KEY);
+      closeEditor();
+      showToast(added.length + ' neue Varianten für „' + concept.title + '“');
+      return;
+    }
+
+    if (st.mode === 'card-edit') {
+      var res = saveCardToStore(store, deck, card, st.conceptId);
+      saveStore(store, STORE_KEY);
+      var it = st.item;
+      closeEditor();
+      if (it) {
+        var same = res.concept.slides.filter(function (s) { return s.id === it.slide.id; })[0] ||
+          res.concept.slides.filter(function (s) { return s.type !== 'info'; })[0];
+        if (same) rerenderFeedItem(it, same);
+      }
+      showToast('Karte gespeichert · ' + res.concept.slides.length + ' Varianten');
+      return;
+    }
+
+    // card-new
+    if (!deck) {
+      deck = createOwnDeck(store, 'Eigene Karten', focusCollectionId);
+      store.activeDeckId = deck.id;
+      feedDirty = true;
+    }
+    var created = saveCardToStore(store, deck, card, null);
+    saveStore(store, STORE_KEY);
+    if (deckActiveInFeed(deck)) feedSelector.registerConcept(created.concept, deck);
+    else if (!feedDirty) feedDirty = true;
+    showToast('Karte gespeichert · ' + created.concept.slides.length + ' Varianten' + (isDeckActive(store, deck) ? '' : ' (Deck ist pausiert)'));
+    if (andNext) {
+      // Nächste Karte: gleiches Deck, leere Felder, Schreibfeld bleibt auf – Tastatur bleibt offen
+      editorState = { mode: 'card-new', deckId: deck.id, card: null, sel: { start: -1, end: -1 } };
+      editorState.fields = fieldsFromState(editorState);
+      renderEditor();
+      editorScrollEl.scrollTop = 0;
+      openComposer('question');
+      return;
+    }
+    closeEditor();
+    if (feedDirty && !isModalOpen) buildFeed(currentMode === 'feed' ? 'feed' : currentMode, false);
+  }
+
+  editorSaveBtn.addEventListener('click', function () { saveEditor(false); });
+  editorSaveNextBtn.addEventListener('click', function () { saveEditor(true); });
+  editorCancelBtn.addEventListener('click', closeEditor);
+
+  /** Zeigt eine geänderte Slide an derselben Stelle im Feed. War sie schon beantwortet, als Vorschau mit Lösung. */
+  function rerenderFeedItem(item, slide) {
+    var idx = feedItems.indexOf(item);
+    if (idx === -1) return;
+    var wasResolved = Boolean(item.resolved && slide.type !== 'info');
+    item.slide = slide;
+    item.resolved = slide.type === 'info';
+    item.recallPhase = SELF_RATED_TYPES[slide.type] ? 'prompt' : null;
+    item.verdict = null;
+    item.guess = false;
+    if (slide.type === 'tap_choice') {
+      var sh = shuffleForSlide(store, slide, Math.random);
+      item.displayOptions = sh.displayOptions;
+      item.displayCorrectIndex = sh.displayCorrectIndex;
+    }
+    var oldEl = feedTrackEl.children[idx];
+    var el = renderSlide(item);
+    feedTrackEl.replaceChild(el, oldEl);
+    if (wasResolved) {
+      // Schon beantwortet: nicht nochmal abfragen, sondern die neue Fassung mit Lösung zeigen
+      item.resolved = true;
+      if (SELF_RATED_TYPES[slide.type]) { revealRecallItem(item, el, true); item.recallPhase = 'rated'; }
+      if (slide.type === 'swipe') { var z = el.querySelector('.thumb-zone'); if (z) z.classList.add('is-answered'); }
+      if (slide.type === 'tap_choice') markChoiceButtons(el, item.displayCorrectIndex, -1);
+      if (slide.type === 'tap_error') {
+        var t = el.querySelectorAll('.error-word[data-is-target="1"]');
+        for (var i = 0; i < t.length; i++) t[i].classList.add('is-correct-word');
+      }
+      el.classList.add('is-answered');
+      hideAuxRow(el);
+      setVerdict(item, 'neutral', 'Gespeichert');
+      renderAfterAnswer(item, el);
+      finishReading();
+    } else {
+      Reader.sectionEl = null;
+      if (idx === currentIndex) readCurrentSlide();
+    }
+    syncActionRail();
+  }
+
+  function removeCurrentFeedItem() {
+    var el = feedTrackEl.children[currentIndex];
+    feedItems.splice(currentIndex, 1);
+    if (el) feedTrackEl.removeChild(el);
+    if (currentMode === 'feed' && feedSelector && currentIndex >= feedItems.length) appendNextFromSelector();
+    if (feedItems.length === 0) { buildFeed(currentMode, false); return; }
+    Reader.sectionEl = null;
+    snapToIndex(Math.min(currentIndex, feedItems.length - 1), false);
+  }
+
+  // ---- Aktionsmenü (langer Druck) ------------------------------------------------------
+  function itemContext(item) {
+    if (!item || !item.slide || item.slide.synthetic) return null;
+    var deck = getDeckById(item.deckId) || findDeckForConcept(store, item.conceptId || item.slide.conceptId);
+    var concept = deck ? findConceptInDeck(deck, item.conceptId || item.slide.conceptId) : null;
+    return concept ? { deck: deck, concept: concept } : null;
+  }
+
+  function renderSlideActions() {
+    var ctx = itemContext(actionsItem);
+    if (!ctx) return;
+    var isCard = Boolean(ctx.concept.builder);
+    var rows = isCard
+      ? [['edit-card', 'Karte bearbeiten']]
+      : [['edit-slide', 'Diese Slide bearbeiten'], ['add-variant', 'Variante hinzufügen']];
+    rows.push(['new-card', 'Neue Karte in diesem Deck']);
+    rows.push(['delete', actionsConfirmDelete
+      ? 'Wirklich löschen? Nochmal tippen'
+      : (isCard ? 'Karte löschen' : 'Diese Slide löschen')]);
+    actionsTitleEl.textContent = (isCard ? 'Eigene Karte' : (TYPE_LABELS[actionsItem.slide.type] || 'Slide')) + ' · ' + ctx.concept.title;
+    actionsListEl.innerHTML = rows.map(function (r) {
+      return '<button type="button" class="action-item' + (r[0] === 'delete' ? ' is-danger' : '') + (r[0] === 'delete' && actionsConfirmDelete ? ' is-confirm' : '') + '" data-slide-action="' + r[0] + '">' + escapeHtml(r[1]) + '</button>';
+    }).join('');
+  }
+
+  function openSlideActions(item) {
+    if (isActionsOpen || isEditorOpen || isModalOpen || isCommentsOpen) return;
+    if (!itemContext(item)) {
+      if (item && item.slide && item.slide.synthetic) showToast('Sonder-Slides lassen sich nicht bearbeiten');
+      return;
+    }
+    actionsItem = item;
+    actionsConfirmDelete = false;
+    renderSlideActions();
+    clearTimeout(actionsCloseTimer);
+    isActionsOpen = true;
+    actionsOverlayEl.classList.remove('is-hidden');
+    void actionsOverlayEl.offsetWidth;
+    actionsOverlayEl.classList.add('is-open');
+    if (settings.vibration && vibrationSupported) { try { navigator.vibrate(8); } catch (err) {} }
+  }
+
+  function closeSlideActions() {
+    if (!isActionsOpen) return;
+    isActionsOpen = false;
+    actionsOverlayEl.classList.remove('is-open');
+    clearTimeout(actionsCloseTimer);
+    actionsCloseTimer = setTimeout(function () { if (!isActionsOpen) actionsOverlayEl.classList.add('is-hidden'); }, reducedMotion ? 0 : 400);
+  }
+
+  actionsOverlayEl.addEventListener('click', function (e) {
+    if (e.target === actionsOverlayEl) { closeSlideActions(); return; }
+    var btn = e.target.closest('[data-slide-action]');
+    if (!btn || !actionsItem) return;
+    var item = actionsItem;
+    var ctx = itemContext(item);
+    if (!ctx) { closeSlideActions(); return; }
+    var action = btn.dataset.slideAction;
+    if (action === 'delete') {
+      if (!actionsConfirmDelete) { actionsConfirmDelete = true; renderSlideActions(); return; }
+      var res = deleteSlideFromStore(store, ctx.deck, ctx.concept.id, item.slide.id);
+      saveStore(store, STORE_KEY);
+      closeSlideActions();
+      if (feedItems[currentIndex] === item) removeCurrentFeedItem();
+      showToast(res && res.conceptRemoved ? 'Gelöscht – das Konzept ist weg' : 'Slide gelöscht');
+      updateModeBadges();
+      return;
+    }
+    closeSlideActions();
+    if (action === 'edit-card') {
+      openEditor({ mode: 'card-edit', deckId: ctx.deck.id, conceptId: ctx.concept.id, card: ctx.concept.card, item: item });
+    } else if (action === 'edit-slide') {
+      openEditor({ mode: 'slide', slide: item.slide, item: item });
+    } else if (action === 'add-variant') {
+      openEditor({ mode: 'variant', deckId: ctx.deck.id, conceptId: ctx.concept.id, conceptTitle: ctx.concept.title,
+        hasInfo: ctx.concept.slides.some(function (s) { return s.type === 'info'; }), card: null });
+    } else if (action === 'new-card') {
+      openEditor({ mode: 'card-new', deckId: ctx.deck.id, card: null });
+    }
+  });
+
+  // Rechtsklick am Computer öffnet dasselbe Menü wie langer Druck am Handy
+  feedViewportEl.addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+    if (drag.longFired) return;
+    openSlideActions(feedItems[currentIndex]);
   });
 
   // =========================================================================
@@ -4160,35 +5553,81 @@
     '</div>';
   }
 
+  // ---- v9: Deck-Panel mit Sammlungen ------------------------------------------------
+  var focusCollectionId = null;
+  var pendingRemoveCollectionId = null;
+
+  function allConceptsOf(decks) {
+    var out = [];
+    decks.forEach(function (d) { out = out.concat(d.concepts || []); });
+    return { concepts: out };
+  }
+
+  function activeDeckCount() {
+    return store.decks.filter(function (d) { return isDeckActive(store, d); }).length;
+  }
+
+  function deckRowHtml(deck) {
+    var isActive = !focusCollectionId && deck.id === store.activeDeckId;
+    var isConfirm = pendingDeleteDeckId === deck.id;
+    var prog = computeDeckProgress(deck, store);
+    var col = deck.collectionId ? findCollection(store, deck.collectionId) : null;
+    var colPaused = col && col.inFeed === false;
+    return (
+      '<div class="deck-row ' + (isActive ? 'is-active' : '') + (colPaused ? ' is-muted' : '') + '">' +
+        '<button type="button" class="deck-select-btn" data-select-deck="' + escapeHtml(deck.id) + '">' +
+          '<div class="deck-title-line">' +
+            '<span class="deck-title-text">' + escapeHtml(deck.title) + '</span>' +
+          '</div>' +
+          '<div class="deck-meta">' +
+            '<span>' + deck.concepts.length + ' Konzepte</span><span>·</span>' +
+            '<span>' + prog.solid + ' sitzen</span>' +
+            (deck.examDate ? '<span>·</span><span>Prüfung ' + escapeHtml(formatExamDate(deck.examDate)) + '</span>' : '') +
+          '</div>' +
+          progressStackHtml(prog) +
+        '</button>' +
+        '<button type="button" class="feed-toggle ' + (deck.inFeed ? 'is-on' : '') + '" data-feed-toggle="' + escapeHtml(deck.id) + '" aria-pressed="' + (deck.inFeed ? 'true' : 'false') + '">' +
+          (deck.inFeed ? 'Im Feed' : 'Pausiert') +
+        '</button>' +
+        '<button type="button" class="deck-del-btn ' + (isConfirm ? 'is-confirm' : '') + '" data-delete-deck="' + escapeHtml(deck.id) + '">' +
+          (isConfirm ? 'Wirklich?' : 'Löschen') +
+        '</button>' +
+      '</div>'
+    );
+  }
+
   function renderDecksList() {
-    var feedCount = store.decks.filter(function (d) { return d.inFeed; }).length;
-    decksListEl.innerHTML = store.decks.map(function (deck) {
-      var isActive = deck.id === store.activeDeckId;
-      var isConfirm = pendingDeleteDeckId === deck.id;
-      var prog = computeDeckProgress(deck, store);
+    var cols = store.collections || [];
+    var html = cols.map(function (col) {
+      var decks = decksInCollection(store, col.id);
+      var prog = computeDeckProgress(allConceptsOf(decks), store);
+      var paused = col.inFeed === false;
       return (
-        '<div class="deck-row ' + (isActive ? 'is-active' : '') + '">' +
-          '<button type="button" class="deck-select-btn" data-select-deck="' + escapeHtml(deck.id) + '">' +
-            '<div class="deck-title-line">' +
-              '<span class="deck-title-text">' + escapeHtml(deck.title) + '</span>' +
-            '</div>' +
-            '<div class="deck-meta">' +
-              '<span>' + deck.concepts.length + ' Konzepte</span><span>·</span>' +
-              '<span>' + prog.solid + ' sitzen</span>' +
-              (deck.examDate ? '<span>·</span><span>Prüfung ' + escapeHtml(formatExamDate(deck.examDate)) + '</span>' : '') +
-            '</div>' +
-            progressStackHtml(prog) +
-          '</button>' +
-          '<button type="button" class="feed-toggle ' + (deck.inFeed ? 'is-on' : '') + '" data-feed-toggle="' + escapeHtml(deck.id) + '" aria-pressed="' + (deck.inFeed ? 'true' : 'false') + '"' +
-            (deck.inFeed && feedCount <= 1 ? ' title="Mindestens ein Deck bleibt im Feed"' : '') + '>' +
-            (deck.inFeed ? 'Im Feed' : 'Pausiert') +
-          '</button>' +
-          '<button type="button" class="deck-del-btn ' + (isConfirm ? 'is-confirm' : '') + '" data-delete-deck="' + escapeHtml(deck.id) + '">' +
-            (isConfirm ? 'Wirklich?' : 'Löschen') +
-          '</button>' +
+        '<div class="collection-block' + (paused ? ' is-paused' : '') + (focusCollectionId === col.id ? ' is-focused' : '') + '">' +
+          '<div class="collection-head">' +
+            '<button type="button" class="collection-select-btn" data-select-collection="' + escapeHtml(col.id) + '">' +
+              '<span class="collection-title">' + escapeHtml(col.title) + '</span>' +
+              '<span class="collection-meta">' + decks.length + (decks.length === 1 ? ' Deck' : ' Decks') +
+                ' · ' + prog.solid + '/' + prog.total + ' sitzen' +
+                (col.examDate ? ' · Prüfung ' + escapeHtml(formatExamDate(col.examDate)) : '') +
+              '</span>' +
+            '</button>' +
+            '<button type="button" class="feed-toggle ' + (paused ? '' : 'is-on') + '" data-collection-toggle="' + escapeHtml(col.id) + '" aria-pressed="' + (paused ? 'false' : 'true') + '">' +
+              (paused ? 'Pausiert' : 'Im Feed') +
+            '</button>' +
+          '</div>' +
+          '<div class="collection-decks">' +
+            (decks.length ? decks.map(deckRowHtml).join('')
+              : '<p class="collection-empty">Noch leer. Neue Decks beim Import hier einordnen oder ein Deck antippen und unter „Sammlung“ zuordnen.</p>') +
+          '</div>' +
         '</div>'
       );
     }).join('');
+    var loose = store.decks.filter(function (d) { return !d.collectionId; });
+    if (loose.length) {
+      html += (cols.length ? '<div class="collection-loose-title">Ohne Sammlung</div>' : '') + loose.map(deckRowHtml).join('');
+    }
+    decksListEl.innerHTML = html;
   }
 
   function formatExamDate(iso) {
@@ -4211,56 +5650,147 @@
       '<p class="plan-note">Freier Abruf ist selbst bewertet, Auswahl (Bullshit-Check, Quick-Choice, Fehler-Scan) automatisch.</p>';
   }
 
+  function planNoteHtml(plan, fallback) {
+    return plan
+      ? '<p class="plan-note ' + (plan.tooTight ? 'is-tight' : '') + '">' + escapeHtml(describeExamPlan(plan)) + '</p>'
+      : '<p class="plan-note">' + escapeHtml(fallback) + '</p>';
+  }
+
+  function collectionOptionsHtml(selectedId) {
+    return '<option value="">Ohne Sammlung</option>' + (store.collections || []).map(function (c) {
+      return '<option value="' + escapeHtml(c.id) + '"' + (c.id === selectedId ? ' selected' : '') + '>' + escapeHtml(c.title) + '</option>';
+    }).join('');
+  }
+
+  function renderCollectionDetail(col) {
+    var decks = decksInCollection(store, col.id);
+    var all = allConceptsOf(decks);
+    var prog = computeDeckProgress(all, store);
+    var ownDated = decks.filter(function (d) { return parseExamDate(d.examDate); }).length;
+    var confirm = pendingRemoveCollectionId === col.id;
+    deckDetailEl.innerHTML =
+      '<span class="panel-section-title">Sammlung</span>' +
+      '<input id="collectionTitleInput" class="field-input" type="text" maxlength="80" value="' + escapeHtml(col.title) + '" aria-label="Name der Sammlung" />' +
+      progressStackHtml(prog) + progressLegendHtml(prog) +
+      '<span class="field-label" style="margin-top:6px;">Prüfungsdatum der Sammlung</span>' +
+      '<div class="exam-row">' +
+        '<input id="collectionExamInput" class="field-input" type="date" value="' + escapeHtml(col.examDate || '') + '" />' +
+        (col.examDate ? '<button type="button" id="collectionExamClearBtn" class="ui-btn ui-btn-secondary" style="padding:8px 10px;">Entfernen</button>' : '') +
+      '</div>' +
+      planNoteHtml(computeCollectionPlan(col, store, Date.now()),
+        'Gilt für alle Decks dieser Sammlung ohne eigenes Datum. Ihre neuen Konzepte werden gemeinsam über die Tage bis zur Prüfung verteilt.') +
+      (ownDated ? '<p class="plan-note">' + ownDated + (ownDated === 1 ? ' Deck hat' : ' Decks haben') + ' ein eigenes Datum und plant' + (ownDated === 1 ? '' : 'en') + ' separat.</p>' : '') +
+      '<span class="field-label" style="margin-top:6px;">Abrufquote der Sammlung</span>' +
+      recallRateHtml(all) +
+      '<button type="button" id="collectionRemoveBtn" class="ui-btn ' + (confirm ? 'ui-btn-coral' : 'ui-btn-secondary') + '" style="margin-top:6px;">' +
+        (confirm ? 'Wirklich auflösen? Decks bleiben erhalten' : 'Sammlung auflösen') +
+      '</button>';
+  }
+
   function renderDeckDetail() {
+    if (focusCollectionId) {
+      var focused = findCollection(store, focusCollectionId);
+      if (focused) { renderCollectionDetail(focused); return; }
+      focusCollectionId = null;
+    }
     var deck = getActiveDeck();
     if (!deck) { deckDetailEl.innerHTML = ''; return; }
     var prog = computeDeckProgress(deck, store);
     var plan = computeExamPlan(deck, store, Date.now());
+    var col = deck.collectionId ? findCollection(store, deck.collectionId) : null;
+    var inherits = !deck.examDate && col && col.examDate;
     deckDetailEl.innerHTML =
       '<span class="panel-section-title">' + escapeHtml(deck.title) + '</span>' +
       progressStackHtml(prog) + progressLegendHtml(prog) +
+      ((store.collections || []).length
+        ? '<span class="field-label" style="margin-top:6px;">Sammlung</span>' +
+          '<select id="deckCollectionSelect" class="field-select">' + collectionOptionsHtml(deck.collectionId) + '</select>'
+        : '') +
       '<span class="field-label" style="margin-top:6px;">Prüfungsdatum (optional)</span>' +
       '<div class="exam-row">' +
         '<input id="examDateInput" class="field-input" type="date" value="' + escapeHtml(deck.examDate || '') + '" />' +
         (deck.examDate ? '<button type="button" id="examDateClearBtn" class="ui-btn ui-btn-secondary" style="padding:8px 10px;">Entfernen</button>' : '') +
       '</div>' +
-      (plan ? '<p class="plan-note ' + (plan.tooTight ? 'is-tight' : '') + '">' + escapeHtml(describeExamPlan(plan)) + '</p>'
-            : '<p class="plan-note">Mit Datum verteilt BrainFeed neue Konzepte über die Tage bis zur Prüfung und legt keine Wiederholung dahinter.</p>') +
+      (inherits ? '<p class="plan-note">Es gilt die Prüfung der Sammlung „' + escapeHtml(col.title) + '“ am ' + escapeHtml(formatExamDate(col.examDate)) + '. Ein eigenes Datum hat Vorrang.</p>' : '') +
+      planNoteHtml(plan, 'Mit Datum verteilt BrainFeed neue Konzepte über die Tage bis zur Prüfung und legt keine Wiederholung dahinter.') +
       '<span class="field-label" style="margin-top:6px;">Abrufquote</span>' +
       recallRateHtml(deck);
   }
 
+  function refreshDeckPanel() {
+    renderDecksList();
+    renderDeckDetail();
+    renderInspector();
+  }
+
   deckDetailEl.addEventListener('change', function (e) {
-    if (e.target && e.target.id === 'examDateInput') {
-      var deck = getActiveDeck();
-      if (!deck) return;
-      var v = e.target.value;
-      deck.examDate = /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null;
-      saveStore(store, STORE_KEY);
-      feedDirty = true;
-      renderDeckDetail();
-      renderDecksList();
+    var t = e.target;
+    if (!t) return;
+    var deck = getActiveDeck();
+    var col = focusCollectionId ? findCollection(store, focusCollectionId) : null;
+    if (t.id === 'examDateInput' && deck) {
+      deck.examDate = /^\d{4}-\d{2}-\d{2}$/.test(t.value) ? t.value : null;
+    } else if (t.id === 'deckCollectionSelect' && deck) {
+      deck.collectionId = t.value && findCollection(store, t.value) ? t.value : null;
+      showToast(deck.collectionId ? 'Deck einsortiert' : 'Deck ohne Sammlung');
+    } else if (t.id === 'collectionTitleInput' && col) {
+      col.title = t.value.trim() || col.title;
+    } else if (t.id === 'collectionExamInput' && col) {
+      col.examDate = /^\d{4}-\d{2}-\d{2}$/.test(t.value) ? t.value : null;
+    } else {
+      return;
     }
+    saveStore(store, STORE_KEY);
+    feedDirty = true;
+    refreshDeckPanel();
   });
+
   deckDetailEl.addEventListener('click', function (e) {
-    if (e.target && e.target.id === 'examDateClearBtn') {
-      var deck = getActiveDeck();
-      if (!deck) return;
+    var id = e.target && e.target.id;
+    var deck = getActiveDeck();
+    var col = focusCollectionId ? findCollection(store, focusCollectionId) : null;
+    if (id === 'examDateClearBtn' && deck) {
       deck.examDate = null;
-      saveStore(store, STORE_KEY);
-      feedDirty = true;
-      renderDeckDetail();
-      renderDecksList();
+    } else if (id === 'collectionExamClearBtn' && col) {
+      col.examDate = null;
+    } else if (id === 'collectionRemoveBtn' && col) {
+      if (pendingRemoveCollectionId !== col.id) {
+        pendingRemoveCollectionId = col.id;
+        renderDeckDetail();
+        return;
+      }
+      pendingRemoveCollectionId = null;
+      removeCollection(store, col.id);
+      focusCollectionId = null;
+      showToast('Sammlung aufgelöst – die Decks sind noch da');
+    } else {
+      return;
     }
+    saveStore(store, STORE_KEY);
+    feedDirty = true;
+    refreshDeckPanel();
   });
 
   decksListEl.addEventListener('click', function (e) {
+    var colToggle = e.target.closest('[data-collection-toggle]');
+    if (colToggle) {
+      var tc = findCollection(store, colToggle.dataset.collectionToggle);
+      if (!tc) return;
+      if (tc.inFeed !== false) {
+        var others = store.decks.filter(function (d) { return d.collectionId !== tc.id && isDeckActive(store, d); }).length;
+        if (others === 0) { showToast('Mindestens ein Deck bleibt im Feed'); return; }
+      }
+      tc.inFeed = tc.inFeed === false;
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      renderDecksList();
+      return;
+    }
     var feedBtn = e.target.closest('[data-feed-toggle]');
     if (feedBtn) {
       var fd = getDeckById(feedBtn.dataset.feedToggle);
       if (!fd) return;
-      var onCount = store.decks.filter(function (d) { return d.inFeed; }).length;
-      if (fd.inFeed && onCount <= 1) { showToast('Mindestens ein Deck bleibt im Feed'); return; }
+      if (isDeckActive(store, fd) && activeDeckCount() <= 1) { showToast('Mindestens ein Deck bleibt im Feed'); return; }
       fd.inFeed = !fd.inFeed;
       saveStore(store, STORE_KEY);
       feedDirty = true;
@@ -4281,30 +5811,46 @@
       pendingDeleteDeckId = null;
       deleteDeckFromStore(store, id);
       if (store.decks.length === 0) importDeckIntoStore(store, createDemoDeckSource(), { activate: true });
-      if (!store.decks.some(function (d) { return d.inFeed; })) {
+      if (activeDeckCount() === 0) {
         var a = getActiveDeck();
-        if (a) a.inFeed = true;
+        if (a) {
+          a.inFeed = true;
+          var ac = a.collectionId ? findCollection(store, a.collectionId) : null;
+          if (ac) ac.inFeed = true;
+        }
       }
       saveStore(store, STORE_KEY);
       feedDirty = true;
-      renderDecksList();
-      renderDeckDetail();
-      renderInspector();
+      refreshDeckPanel();
       showToast('Deck gelöscht');
+      return;
+    }
+    var colBtn = e.target.closest('[data-select-collection]');
+    if (colBtn) {
+      focusCollectionId = colBtn.dataset.selectCollection;
+      pendingRemoveCollectionId = null;
+      refreshDeckPanel();
       return;
     }
     var selBtn = e.target.closest('[data-select-deck]');
     if (selBtn) {
+      focusCollectionId = null;
       store.activeDeckId = selBtn.dataset.selectDeck;
       saveStore(store, STORE_KEY);
-      renderDecksList();
-      renderDeckDetail();
-      renderInspector();
+      refreshDeckPanel();
     }
   });
 
-  function renderInspector() {
+  /** Was das Panel gerade zeigt: eine Sammlung oder das gewählte Deck. */
+  function focusScope() {
+    var col = focusCollectionId ? findCollection(store, focusCollectionId) : null;
+    if (col) return { title: col.title, concepts: allConceptsOf(decksInCollection(store, col.id)).concepts };
     var deck = getActiveDeck();
+    return deck ? { title: deck.title, concepts: deck.concepts || [] } : null;
+  }
+
+  function renderInspector() {
+    var deck = focusScope();
     if (!deck || !deck.concepts) {
       inspectorSummaryEl.textContent = '0/0 sitzt';
       inspectorListEl.innerHTML = '';
@@ -4384,8 +5930,11 @@
     if (settings.vibration) Signals.play('correct', { sound: false, vibration: true });
   });
 
-  // --- A3 IMPORT UI ---
+  // --- A3 IMPORT UI (v9: Sammlungen, Datei, Fortsetzung, Teil-Import) ---
   promptPreviewEl.textContent = IMPORT_PROMPT;
+  var NEXT_PROMPT = 'weiter – liefere die nächsten (höchstens 8) Konzepte aus "remaining" als vollständiges, gültiges JSON nach demselben Schema, mit derselben vollständigen "conceptList".';
+  var MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
+  function pluralKonzept(n) { return n + (n === 1 ? ' Konzept' : ' Konzepte'); }
 
   function refreshImportUI() {
     var prev = targetDeckSelectEl.value || '__NEW__';
@@ -4395,58 +5944,221 @@
     }
     targetDeckSelectEl.innerHTML = opts;
     if (prev === '__NEW__' || store.decks.some(function (d) { return d.id === prev; })) targetDeckSelectEl.value = prev;
-    newDeckTitleWrapEl.style.display = targetDeckSelectEl.value === '__NEW__' ? 'flex' : 'none';
+    // Sammlung für neue Decks: vorbelegt mit der gerade fokussierten Sammlung
+    var prevCol = newDeckCollectionSelectEl.value;
+    newDeckCollectionSelectEl.innerHTML = collectionOptionsHtml(null);
+    var preset = focusCollectionId || prevCol || '';
+    if (preset && findCollection(store, preset)) newDeckCollectionSelectEl.value = preset;
+    syncImportTargetUI();
     promptPreviewEl.textContent = IMPORT_PROMPT;
+    updateJsonStatus();
   }
 
+  function syncImportTargetUI() {
+    var isNew = targetDeckSelectEl.value === '__NEW__';
+    newDeckTitleWrapEl.style.display = isNew ? 'flex' : 'none';
+    newDeckCollectionWrapEl.style.display = isNew && (store.collections || []).length ? 'flex' : 'none';
+  }
+
+  function updateJsonStatus() {
+    var a = analyzeImportText(step2InputEl.value);
+    var n = a.chars ? a.chars.toLocaleString('de-DE') + ' Zeichen' : '';
+    var cls = '', txt = '';
+    if (a.state === 'ok') {
+      cls = 'is-ok';
+      txt = '✓ Vollständiges JSON · ' + n + (a.concepts ? ' · ' + a.concepts + (a.concepts === 1 ? ' Konzept' : ' Konzepte') : '') +
+        (a.listed && a.listed > a.concepts ? ' (von ' + a.listed + ' in der Liste)' : '');
+    } else if (a.state === 'truncated') {
+      cls = 'is-warn';
+      txt = '✕ Endet mitten im JSON (' + n + ') – die KI-Antwort wurde abgeschnitten. Schreib der KI „weiter“ und nutze „Fortsetzung anhängen“.';
+    } else if (a.state === 'double') {
+      cls = 'is-warn';
+      txt = 'Zwei JSON-Antworten hintereinander – bitte einzeln importieren.';
+    } else if (a.state === 'invalid') {
+      cls = 'is-err';
+      txt = 'Kein gültiges JSON (' + n + '): ' + a.message;
+    }
+    jsonStatusEl.className = 'json-status ' + cls;
+    jsonStatusEl.textContent = txt;
+    return a;
+  }
+
+  var jsonStatusTimer = null;
+  step2InputEl.addEventListener('input', function () {
+    clearTimeout(jsonStatusTimer);
+    jsonStatusTimer = setTimeout(updateJsonStatus, 250);
+  });
+
+  function setImportText(text, how) {
+    step2InputEl.value = text;
+    step2ErrorBoxEl.classList.remove('is-visible');
+    var a = updateJsonStatus();
+    if (how) showToast(how + ' · ' + (a.chars || 0).toLocaleString('de-DE') + ' Zeichen');
+  }
+
+  function readClipboard() {
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') return Promise.reject(new Error('unsupported'));
+    return navigator.clipboard.readText();
+  }
+
+  pasteJsonBtn.addEventListener('click', function () {
+    readClipboard().then(function (t) {
+      if (!t) { showToast('Zwischenablage ist leer'); return; }
+      setImportText(t, 'Eingefügt');
+    }).catch(function () {
+      step2InputEl.focus();
+      showToast('Bitte lange ins Feld tippen und „Einfügen“ wählen');
+    });
+  });
+
+  appendJsonBtn.addEventListener('click', function () {
+    readClipboard().then(function (t) {
+      if (!t) { showToast('Zwischenablage ist leer'); return; }
+      setImportText(appendContinuation(step2InputEl.value, t), 'Fortsetzung angehängt');
+    }).catch(function () {
+      // Ohne Zugriff auf die Zwischenablage: Cursor ans Ende, dann selbst einfügen
+      step2InputEl.focus();
+      var end = step2InputEl.value.length;
+      try { step2InputEl.setSelectionRange(end, end); } catch (err) {}
+      step2InputEl.scrollTop = step2InputEl.scrollHeight;
+      showToast('Cursor steht am Ende – jetzt die Fortsetzung einfügen');
+    });
+  });
+
+  clearJsonBtn.addEventListener('click', function () {
+    setImportText('', '');
+    reviewedImportText = null;
+    step2InputEl.focus();
+  });
+
+  function loadImportFile(file) {
+    if (!file) return;
+    if (file.size > MAX_IMPORT_FILE_BYTES) { showToast('Datei zu groß (max. 5 MB)'); return; }
+    var reader = new FileReader();
+    reader.onload = function () { setImportText(String(reader.result || ''), 'Datei „' + file.name + '“ geladen'); };
+    reader.onerror = function () { showToast('Datei konnte nicht gelesen werden'); };
+    reader.readAsText(file, 'utf-8');
+  }
+
+  fileJsonBtn.addEventListener('click', function () { fileJsonInputEl.value = ''; fileJsonInputEl.click(); });
+  fileJsonInputEl.addEventListener('change', function () { loadImportFile(fileJsonInputEl.files && fileJsonInputEl.files[0]); });
+  step2InputEl.addEventListener('dragover', function (e) {
+    if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') !== -1) {
+      e.preventDefault();
+      step2InputEl.classList.add('is-dragover');
+    }
+  });
+  step2InputEl.addEventListener('dragleave', function () { step2InputEl.classList.remove('is-dragover'); });
+  step2InputEl.addEventListener('drop', function (e) {
+    step2InputEl.classList.remove('is-dragover');
+    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) { e.preventDefault(); loadImportFile(f); }
+  });
+
   copyPromptBtn.addEventListener('click', function () { copyToClipboard(IMPORT_PROMPT); showToast('Prompt kopiert – häng dein PDF an'); });
-  loadStep2ExampleBtn.addEventListener('click', function () { step2InputEl.value = STEP2_EXAMPLE; step2ErrorBoxEl.classList.remove('is-visible'); });
-  targetDeckSelectEl.addEventListener('change', function () { newDeckTitleWrapEl.style.display = targetDeckSelectEl.value === '__NEW__' ? 'flex' : 'none'; });
+  loadStep2ExampleBtn.addEventListener('click', function () { setImportText(STEP2_EXAMPLE, ''); });
+  targetDeckSelectEl.addEventListener('change', syncImportTargetUI);
   copyFixPromptBtn.addEventListener('click', function () {
     if (lastStep2Errors.length === 0) return;
     copyToClipboard('Korrigiere bitte exakt folgende Fehler in deinem JSON und gib nur das korrigierte JSON zurueck:\n- ' + lastStep2Errors.join('\n- '));
     showToast('Korrektur-Prompt kopiert');
   });
+  copyNextPromptBtn.addEventListener('click', function () {
+    copyToClipboard(NEXT_PROMPT);
+    showToast('„Weiter“-Nachricht kopiert');
+  });
+
+  function showImportBox(kind, title, items, opts) {
+    var o = opts || {};
+    step2ErrorBoxEl.classList.remove('is-info');
+    step2ErrorTitleEl.textContent = title;
+    step2ErrorListEl.innerHTML = items.join('');
+    copyFixPromptBtn.style.display = o.fix ? '' : 'none';
+    copyNextPromptBtn.hidden = !o.next;
+    step2ErrorBoxEl.classList.add('is-visible');
+    if (kind === 'info') step2ErrorBoxEl.classList.add('is-info');
+    step2ErrorBoxEl.scrollIntoView({ block: 'nearest' });
+  }
 
   importSlidesBtn.addEventListener('click', function () {
     step2ErrorBoxEl.classList.remove('is-visible');
-    copyFixPromptBtn.style.display = '';
     lastStep2Errors = [];
     var appendId = targetDeckSelectEl.value !== '__NEW__' ? targetDeckSelectEl.value : null;
-    step2ErrorBoxEl.classList.remove('is-info');
-    var val = ImportValidator.validateFullImport(step2InputEl.value);
+    var existingIds = {};
+    var target = appendId ? getDeckById(appendId) : null;
+    if (target) (target.concepts || []).forEach(function (c) { if (c.sourceId) existingIds[c.sourceId] = true; });
+    var val = ImportValidator.validateFullImport(step2InputEl.value, { existingSourceIds: existingIds });
     if (!val.ok) {
       lastStep2Errors = val.errors.slice();
-      step2ErrorTitleEl.textContent = 'Import abgelehnt (' + val.errors.length + ' Fehler):';
-      step2ErrorListEl.innerHTML = val.errors.map(function (e) { return '<li>' + escapeHtml(e) + '</li>'; }).join('');
-      step2ErrorBoxEl.classList.add('is-visible');
+      showImportBox('error', 'Import abgelehnt (' + val.errors.length + ' Fehler):',
+        val.errors.map(function (e) { return '<li>' + escapeHtml(e) + '</li>'; }), { fix: !val.truncated });
       return;
     }
     if (reviewedImportText !== step2InputEl.value) {
+      // Schritt 1: Konzeptliste zur Kontrolle – mit Stand je Konzept
       reviewedImportText = step2InputEl.value;
-      step2ErrorTitleEl.textContent = val.conceptList.length + (val.conceptList.length === 1 ? ' Konzept' : ' Konzepte') + ' gefunden. Fehlt etwas aus dem Skript? Sonst nochmal tippen.';
-      step2ErrorListEl.innerHTML = val.conceptList.map(function (c) {
-        return '<li>' + escapeHtml(c.title + ' (' + c.sourceRef + ')') + '</li>';
-      }).join('') + (val.remaining ? '<li><strong>Noch offen: ' + escapeHtml(val.remaining) + '</strong></li>' : '');
-      copyFixPromptBtn.style.display = 'none';
-      step2ErrorBoxEl.classList.add('is-visible', 'is-info');
-      step2ErrorBoxEl.scrollIntoView({ block: 'nearest' });
+      var pendingIds = {};
+      val.pending.forEach(function (c) { pendingIds[c.id] = true; });
+      var nNow = val.conceptList.filter(function (c) { return val.covered[c.id] && !existingIds[c.id]; }).length;
+      var items = val.conceptList.map(function (c) {
+        var mark = existingIds[c.id] ? '↺ schon im Deck · ' : (pendingIds[c.id] ? '… folgt noch · ' : '✓ ');
+        return '<li>' + escapeHtml(mark + c.title + ' (' + c.sourceRef + ')') + '</li>';
+      });
+      showImportBox('info',
+        nNow + (nNow === 1 ? ' Konzept' : ' Konzepte') + ' in dieser Antwort' +
+          (val.pending.length ? ', ' + val.pending.length + (val.pending.length === 1 ? ' folgt noch' : ' folgen noch') : '') +
+          '. Fehlt etwas aus dem Skript? Sonst nochmal tippen.', items);
       return;
     }
     reviewedImportText = null;
     var res = importDeckIntoStore(store, val.parsed, {
       titleOverride: appendId ? '' : newDeckTitleInputEl.value.trim(),
       appendToDeckId: appendId,
+      collectionId: appendId ? null : (newDeckCollectionSelectEl.value || null),
       activate: true
     });
     saveStore(store, STORE_KEY);
+    feedDirty = true;
     step2InputEl.value = '';
     newDeckTitleInputEl.value = '';
-    feedDirty = true;
+    updateJsonStatus();
+    var skippedTxt = res.skipped && res.skipped.length ? ' (' + res.skipped.length + (res.skipped.length === 1 ? ' schon vorhandenes' : ' schon vorhandene') + ' übersprungen)' : '';
+
+    if (val.pending.length) {
+      // Teil-Import: im Import bleiben, Ziel steht schon auf diesem Deck – nächste Antwort einfach einfügen
+      refreshImportUI();
+      targetDeckSelectEl.value = res.deck.id;
+      syncImportTargetUI();
+      showImportBox('info',
+        pluralKonzept(res.addedConcepts.length) + ' in „' + res.deck.title + '“ übernommen' + skippedTxt + '. Noch offen: ' + val.pending.length + '.',
+        ['<li>Schreib der KI „weiter“ (Knopf unten kopiert die Nachricht) und füge die nächste Antwort hier ein – das Ziel-Deck ist schon eingestellt.</li>']
+          .concat(val.pending.map(function (c) { return '<li>' + escapeHtml('… ' + c.title) + '</li>'; })),
+        { next: true });
+      return;
+    }
     closeModal();
     showToast(res.appended
-      ? (res.addedConcepts.length + ' Konzepte angehängt')
+      ? (pluralKonzept(res.addedConcepts.length) + ' angehängt' + skippedTxt)
       : ('Deck „' + res.deck.title + '“ importiert und im Feed'));
+  });
+
+  // A: Neue Karte aus dem Deck-Panel – Ziel ist das gewählte Deck bzw. „Eigene Karten“
+  var addCardBtn = document.getElementById('addCardBtn');
+  addCardBtn.addEventListener('click', function () {
+    var preset = defaultOwnDeckId();
+    if (!focusCollectionId && store.activeDeckId && /^Eigene Karten/.test((getActiveDeck() || {}).title || '')) preset = store.activeDeckId;
+    closeModal();
+    openEditor({ mode: 'card-new', deckId: preset, card: null });
+  });
+
+  addCollectionBtn.addEventListener('click', function () {
+    var col = createCollection(store, '');
+    saveStore(store, STORE_KEY);
+    focusCollectionId = col.id;
+    refreshDeckPanel();
+    var inp = document.getElementById('collectionTitleInput');
+    if (inp) { inp.focus(); inp.select(); }
+    showToast('Sammlung angelegt – gib ihr einen Namen');
   });
 
   deckPillBtn.addEventListener('click', function () { openModal('decks'); });
@@ -4626,8 +6338,12 @@
       checks.push({ ok: !flatArr.ok, label: '11. Flaches Array ohne concepts-Struktur wird abgelehnt (kein Bypass)' });
       var ts = createEmptyStore();
       var base = importDeckIntoStore(ts, ImportValidator.validateSlideImport(STEP2_EXAMPLE).parsed, { activate: true });
-      var app = importDeckIntoStore(ts, ImportValidator.validateSlideImport(STEP2_EXAMPLE).parsed, { appendToDeckId: base.deck.id, activate: true });
-      checks.push({ ok: app.appended && base.deck.concepts.length === 4, label: '12. Anhängen an bestehendes Deck funktioniert sauber' });
+      var more = JSON.parse(STEP2_EXAMPLE);
+      more.concepts.forEach(function (c, i) { c.id = 'neu' + i; c.slides.forEach(function (s, j) { s.id = 'neu' + i + '_' + j; }); });
+      var app = importDeckIntoStore(ts, ImportValidator.validateSlideImport(JSON.stringify(more)).parsed, { appendToDeckId: base.deck.id, activate: true });
+      // v9: dieselben Konzepte nochmal anhängen legt nichts doppelt an
+      var again = importDeckIntoStore(ts, ImportValidator.validateSlideImport(STEP2_EXAMPLE).parsed, { appendToDeckId: base.deck.id, activate: true });
+      checks.push({ ok: app.appended && again.skipped.length === 2 && base.deck.concepts.length === 4, label: '12. Anhängen an bestehendes Deck funktioniert sauber (ohne Doppelungen)' });
     } catch (err) {
       checks.push({ ok: false, label: 'Fehler: ' + err.message });
     }
@@ -5287,7 +7003,8 @@
           noJump: noJump,
           dirOk: Math.sign(v[peakIdx]) === -dir,
           rampsUp: peakIdx >= 10,
-          smooth: maxStep < 0.1,
+          // höchstens ~6 % der Stoßstärke pro Frame: kein Ruck, auch bei kräftigem Schwung
+          smooth: maxStep < FLOW_KICK * 0.06,
           settles: Math.abs(v[v.length - 1]) < 0.02
         };
       }
@@ -5525,9 +7242,10 @@
         err.querySelectorAll('.error-word.rw').length === 3 && wrapWords(p) === false;
     });
     test('v8.3 Sprechtempo: lange Wörter länger, Pausen an Satzzeichen', function () {
-      return wordDuration('Baukastensystem') > wordDuration('und') && wordDuration('und') >= 260 &&
-        wordDuration('Prozesse.') > wordDuration('Prozesse') && wordDuration('Netze,') > wordDuration('Netze') &&
-        wordDuration('Systeme.') > wordDuration('Systeme,');
+      // Grundtempo (Faktor 1) – unabhängig von der gewählten Einstellung
+      return wordDuration('Baukastensystem', 1) > wordDuration('und', 1) && wordDuration('und', 1) >= 260 &&
+        wordDuration('Prozesse.', 1) > wordDuration('Prozesse', 1) && wordDuration('Netze,', 1) > wordDuration('Netze', 1) &&
+        wordDuration('Systeme.', 1) > wordDuration('Systeme,', 1);
     });
     test('v8.4 Hervorhebung läuft Wort für Wort und endet sauber (abschaltbar)', function () {
       if (reducedMotion) return true;
@@ -5559,6 +7277,359 @@
       settings.readingSpeed = saved;
       renderSettings();
       return slow > normal && normal > fast && Math.abs(normal / fast - 1.7) < 0.02 && viaSetting && uiOk && READING_SPEEDS.length === 4;
+    });
+
+    test('S1 Sicherheit: präpariertes Deck schleust kein HTML/Skript ein', function () {
+      var X = '<img src=x onerror="window.__bfXss=1"><script>window.__bfXss=1<\/script>';
+      var src = {
+        title: 'Deck ' + X,
+        concepts: [{
+          id: 'c1', title: 'Konzept ' + X, sourceRef: 'S. 1 ' + X,
+          slides: [
+            { id: 's1', type: 'info', text: 'Info **' + X + '**', subtext: X, sourceRef: X, comments: [{ author: '@' + X, text: X }] },
+            { id: 's2', type: 'swipe', text: X, is_bullshit: true, fix: X },
+            { id: 's3', type: 'tap_error', text: 'Satz ' + X, wrong_phrase: 'Satz', fix: X },
+            { id: 's4', type: 'tap_choice', text: X, options: [X, 'b'], correct_index: 0, fix: X },
+            { id: 's5', type: 'recall', prompt: X, answer: X, keypoints: [X] },
+            { id: 's6', type: 'exam_task', task: X, solution: X, rubric: [X] }
+          ]
+        }]
+      };
+      var ts = createEmptyStore();
+      var deck = importDeckIntoStore(ts, src, { activate: true }).deck;
+      var c = deck.concepts[0];
+      var host = document.createElement('div');
+      c.slides.forEach(function (sl, i) {
+        var item = { slide: sl, conceptId: c.id, conceptTitle: c.title, resolved: false, recallPhase: SELF_RATED_TYPES[sl.type] ? 'prompt' : null,
+          resolutionInfo: i === 1 ? c.slides[0] : null, isPretest: i === 1, special: i === 1 ? 'twist' : null,
+          displayOptions: sl.options, displayCorrectIndex: 0 };
+        var el = createSlideElement(item);
+        if (SELF_RATED_TYPES[sl.type]) revealRecallItem(item, el);
+        setVerdict(item, 'err', 'Daneben');
+        renderAfterAnswer(item, el);
+        wrapWords(el.querySelector('.slide-headline'));
+        host.appendChild(el);
+      });
+      host.innerHTML += progressStackHtml(computeDeckProgress(deck, ts)) + progressLegendHtml(computeDeckProgress(deck, ts)) + recallRateHtml(deck);
+      var bad = host.querySelectorAll('img, script, iframe, object, [onerror], [onload], [onclick]').length;
+      return bad === 0 && !window.__bfXss && host.textContent.indexOf('onerror') !== -1;
+    });
+
+    // ---- v9 ----
+    test('v9.1 Kommentarspalte gleitet weich auf und zu', function () {
+      var item = { slide: { id: 'v91', type: 'info', text: 'T', conceptId: 'c', comments: [] }, conceptId: 'c', resolved: true };
+      var opened = openCommentsForItem(item);
+      var isOpen = commentsOverlayEl.classList.contains('is-open') && !commentsOverlayEl.classList.contains('is-hidden');
+      var dur = parseFloat(getComputedStyle(commentsSheetEl).transitionDuration) || 0;
+      closeComments();
+      var closing = !commentsOverlayEl.classList.contains('is-open') && !isCommentsOpen && commentsCloseTimer !== null;
+      return opened && isOpen && closing && (reducedMotion || dur >= 0.3);
+    });
+    test('v9.2 Senden nimmt dem Eingabefeld nicht den Fokus (Tastatur bleibt offen)', function () {
+      var pd = new PointerEvent('pointerdown', { bubbles: true, cancelable: true });
+      var md = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      commentSendBtn.dispatchEvent(pd);
+      commentSendBtn.dispatchEvent(md);
+      return pd.defaultPrevented && md.defaultPrevented && Boolean(commentSendBtn.querySelector('.send-icon-plane'));
+    });
+    test('v9.3 Eigene Kommentare bearbeiten (Text, „bearbeitet“, ID bleibt) und löschen', function () {
+      var ts = createEmptyStore();
+      var n = addUserComment(ts, 's1', '  Erste Fassung ', 1000);
+      var firstText = n.text;
+      var same = editUserComment(ts, 's1', n.id, 'Erste Fassung', 2000);
+      var noEditMark = same && !same.editedAt;
+      var e = editUserComment(ts, 's1', n.id, 'Zweite Fassung', 3000);
+      var empty = editUserComment(ts, 's1', n.id, '   ', 4000);
+      var ok = firstText === 'Erste Fassung' && noEditMark && e.id === n.id && e.text === 'Zweite Fassung' && e.editedAt === 3000 && empty === null &&
+        ts.userComments.s1.length === 1;
+      var del = deleteUserComment(ts, 's1', n.id);
+      return ok && del && !ts.userComments.s1 && addUserComment(ts, 's1', '   ') === null;
+    });
+    test('v9.4 Quick-Choice: bei Wiederholung andere Reihenfolge, richtige Antwort an anderer Stelle', function () {
+      var allOk = true;
+      [2, 3, 4].forEach(function (n) {
+        var opts = []; for (var i = 0; i < n; i++) opts.push('O' + i);
+        var slide = { id: 'q' + n, type: 'tap_choice', options: opts, correct_index: 1 };
+        var ts = createEmptyStore();
+        var prev = shuffleForSlide(ts, slide, Math.random);
+        for (var k = 0; k < 40; k++) {
+          var next = shuffleForSlide(ts, slide, Math.random);
+          if (next.order.join() === prev.order.join() || next.displayCorrectIndex === prev.displayCorrectIndex) allOk = false;
+          if (next.displayOptions[next.displayCorrectIndex] !== 'O1') allOk = false;
+          prev = next;
+        }
+        // auch mit einem Zufall, der immer dasselbe liefert, greift der Rückfall
+        var stuck = function () { return 0; };
+        var a = shuffleForSlide(ts, slide, stuck), b = shuffleForSlide(ts, slide, stuck);
+        if (a.order.join() === b.order.join() || a.displayCorrectIndex === b.displayCorrectIndex) allOk = false;
+      });
+      // gemerkt über Neuladen hinweg
+      var ts2 = createEmptyStore();
+      importDeckIntoStore(ts2, makeSyntheticDeck(1), { activate: true });
+      var sl = ts2.decks[0].concepts[0].slides[1];
+      var first = shuffleForSlide(ts2, sl, Math.random);
+      saveStore(ts2, TEST_TMP_KEY);
+      var re = loadStore(TEST_TMP_KEY);
+      SafeStorage.removeItem(TEST_TMP_KEY);
+      var again = shuffleForSlide(re, re.decks[0].concepts[0].slides[1], Math.random);
+      return allOk && again.displayCorrectIndex !== first.displayCorrectIndex;
+    });
+    test('v9.5 Wiederholung im Feed zeigt die Optionen neu gemischt', function () {
+      var ts = createEmptyStore();
+      var src = { title: 'R', concepts: [
+        { id: 'a', title: 'A', slides: [{ id: 'a1', type: 'tap_choice', text: 'Q?', options: ['w', 'x', 'y', 'z'], correct_index: 2, fix: 'y' }] },
+        { id: 'b', title: 'B', slides: [{ id: 'b1', type: 'swipe', text: 'T', is_bullshit: false, fix: 'f' }] },
+        { id: 'c', title: 'C', slides: [{ id: 'c1', type: 'swipe', text: 'T', is_bullshit: false, fix: 'f' }] },
+        { id: 'd', title: 'D', slides: [{ id: 'd1', type: 'swipe', text: 'T', is_bullshit: false, fix: 'f' }] }
+      ] };
+      var d = importDeckIntoStore(ts, src, { activate: true }).deck;
+      var T = Date.UTC(2026, 11, 1, 10);
+      var sel = new FeedSelector(d, ts, { nowFn: function () { return T; } });
+      var first = sel.next();
+      recordAttemptInStore(ts, { conceptId: first.conceptId, slideId: first.slide.id, type: first.slide.type, result: 'wrong', now: T, sessionId: 'r' });
+      sel.onAnswered(Object.assign({}, first, { isPretest: false }), 'wrong', '');
+      var again = null;
+      for (var i = 0; i < 6; i++) { var p = sel.next(); if (p.done) break; if (p.conceptId === first.conceptId) { again = p; break; } }
+      return first.slide.type === 'tap_choice' && again && again.isRetry &&
+        again.displayOptions.join() !== first.displayOptions.join() && again.displayCorrectIndex !== first.displayCorrectIndex;
+    });
+    test('v9.6 Hintergrund lebt: Funken flackern sanft, Scroll-Schwung deutlich stärker', function () {
+      var sparks = orbs.filter(function (o) { return o.spark; });
+      var calmPeriods = orbs.every(function (o) {
+        var periodS = (Math.PI * 2) / o.twSpeed / 60;
+        return periodS >= 2.5 && periodS <= 8.1 && o.twAmp > 0.3 && o.twAmp < 0.9;
+      });
+      return sparks.length === SPARK_COUNT && calmPeriods && FLOW_KICK >= 3 && FLOW_MAX >= 2 * FLOW_KICK;
+    });
+
+    test('v9.7 Sammlungen: Decks bündeln, Sammlung pausieren, auflösen ohne Datenverlust', function () {
+      var ts = createEmptyStore();
+      var col = createCollection(ts, 'Jura');
+      var a = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true, collectionId: col.id }).deck;
+      var b = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true, collectionId: col.id }).deck;
+      var c = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true }).deck;
+      var grouped = decksInCollection(ts, col.id).length === 2 && c.collectionId === null;
+      col.inFeed = false;
+      var paused = !isDeckActive(ts, a) && !isDeckActive(ts, b) && isDeckActive(ts, c);
+      col.inFeed = true;
+      saveStore(ts, TEST_TMP_KEY);
+      var re = loadStore(TEST_TMP_KEY);
+      SafeStorage.removeItem(TEST_TMP_KEY);
+      var persisted = re.collections.length === 1 && re.collections[0].title === 'Jura' && re.decks[0].collectionId === col.id;
+      removeCollection(re, col.id);
+      var dissolved = re.collections.length === 0 && re.decks.length === 3 && re.decks.every(function (d) { return d.collectionId === null; });
+      return grouped && paused && persisted && dissolved && /Sammlung 2/.test(createCollection(ts, '').title);
+    });
+    test('v9.8 Prüfungsdatum der Sammlung: gilt für alle Decks, neue Konzepte gemeinsam verteilt', function () {
+      var ts = createEmptyStore();
+      var col = createCollection(ts, 'Klausur');
+      var start = new Date(2026, 11, 1, 10, 0, 0).getTime();
+      col.examDate = localIsoDate(start + 3 * DAY_MS);
+      var a = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true, collectionId: col.id }).deck;
+      var b = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true, collectionId: col.id }).deck;
+      var own = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true, collectionId: col.id }).deck;
+      own.examDate = localIsoDate(start + 10 * DAY_MS);
+      var sa = examScopeForDeck(a, ts), so = examScopeForDeck(own, ts);
+      var plan = computeExamPlan(a, ts, start);
+      var shared = sa.key === 'col:' + col.id && so.key === own.id && plan.newPerDay === 5 && plan.newCount === 10;
+      var examAt = parseExamDate(col.examDate);
+      var sel = new FeedSelector([a, b], ts, { nowFn: function () { return start; }, sessionId: 'x' });
+      var introduced = 0, lateDue = false;
+      for (var i = 0; i < 40; i++) {
+        var p = sel.next();
+        if (p.done) break;
+        if (ensureConceptState(ts, p.conceptId).stage === 0) introduced++;
+        var rec = recordAttemptInStore(ts, { conceptId: p.conceptId, slideId: p.slide.id, type: p.slide.type, result: 'correct', pretest: p.isPretest, now: start, sessionId: 'x' });
+        sel.onAnswered(p, 'correct', '');
+        if (rec.state.dueAt > examAt) lateDue = true;
+      }
+      return shared && introduced === 5 && !lateDue && computeCollectionPlan(col, ts, start).newCount === 5;
+    });
+    test('v9.9 Abgeschnittenes JSON wird erkannt, Fortsetzung sauber angehängt', function () {
+      var full = STEP2_EXAMPLE;
+      var cut = Math.floor(full.length * 0.6);
+      var part1 = FENCE + 'json\n' + full.slice(0, cut);
+      var part2 = FENCE + 'json\n' + full.slice(cut - 40) + '\n' + FENCE;
+      var a = analyzeImportText(part1);
+      var v = ImportValidator.validateSlideImport(part1);
+      var joined = appendContinuation(part1, part2);
+      var ok = analyzeImportText(joined).state === 'ok' && stripCodeFences(joined) === full;
+      var dbl = analyzeImportText(full + '\n' + full).state === 'double';
+      return a.state === 'truncated' && !v.ok && v.truncated && /abgeschnitten/.test(v.errors[0]) && ok && dbl;
+    });
+    test('v9.10 Lange Skripte in Teilen importieren (remaining), ohne Doppelungen', function () {
+      var d = JSON.parse(STEP2_EXAMPLE);
+      d.conceptList = [{ id: 'c1', title: 'A', sourceRef: 'S. 1' }, { id: 'c2', title: 'B', sourceRef: 'S. 2' }];
+      var part1 = JSON.parse(JSON.stringify(d));
+      part1.concepts = [d.concepts[0]];
+      part1.remaining = 'c2';
+      var v1 = ImportValidator.validateFullImport(JSON.stringify(part1));
+      var ts = createEmptyStore();
+      var deck = importDeckIntoStore(ts, v1.parsed, { activate: true }).deck;
+      var known = {};
+      deck.concepts.forEach(function (c) { known[c.sourceId] = true; });
+      var part2 = JSON.parse(JSON.stringify(d));
+      part2.remaining = '';
+      var v2 = ImportValidator.validateFullImport(JSON.stringify(part2), { existingSourceIds: known });
+      var res2 = importDeckIntoStore(ts, v2.parsed, { activate: true, appendToDeckId: deck.id });
+      var noRemaining = JSON.parse(JSON.stringify(part1));
+      noRemaining.remaining = '';
+      var strict = ImportValidator.validateFullImport(JSON.stringify(noRemaining));
+      return v1.ok && v1.pending.length === 1 && v1.pending[0].id === 'c2' &&
+        v2.ok && v2.pending.length === 0 && res2.skipped.length === 1 && deck.concepts.length === 2 && !strict.ok;
+    });
+    test('v9.11 Datei-Import und großes Eingabefeld vorhanden', function () {
+      var acc = fileJsonInputEl.getAttribute('accept') || '';
+      return /\.json/.test(acc) && /\.txt/.test(acc) && step2InputEl.classList.contains('json-input') &&
+        step2InputEl.getAttribute('maxlength') === null && Boolean(appendJsonBtn) && Boolean(pasteJsonBtn);
+    });
+
+    // ---- v9: Karten selbst bauen (A) & im Feed bearbeiten (D) ----
+    function ownDeck(ts) { return createOwnDeck(ts, 'Eigene Karten', null); }
+    test('A.1 Karte → Erklärung, Quiz mit Frage, freier Abruf; Erklärung wird Auflösung', function () {
+      var ts = createEmptyStore(), d = ownDeck(ts);
+      var r = saveCardToStore(ts, d, { question: 'Wann ist eine Maßnahme erforderlich?', answer: 'Wenn kein milderes, gleich wirksames Mittel existiert', wrongs: ['Wenn sie günstig ist'], explanation: 'Erforderlich heißt: das mildeste unter gleich wirksamen Mitteln.' });
+      var roles = r.concept.slides.map(function (s) { return s.role; }).join();
+      var ch = r.concept.slides[1], info = r.concept.slides[0];
+      return roles === 'info,choice,recall' && ch.type === 'tap_choice' && ch.text === 'Wann ist eine Maßnahme erforderlich?' &&
+        ch.options.length === 2 && ch.options[ch.correct_index] === 'Wenn kein milderes, gleich wirksames Mittel existiert' &&
+        /mildeste/.test(ch.fix) && info.text === ch.options[0] && /mildeste/.test(info.subtext) &&
+        r.concept.builder && r.concept.card.question && ensureConceptState(ts, r.concept.id).stage === 0;
+    });
+    test('A.2 Falsche Behauptung → Bullshit-Check und Fehler-Scan mit angetippter Stelle', function () {
+      var ts = createEmptyStore(), d = ownDeck(ts);
+      var claim = 'Eine Maßnahme ist erforderlich, wenn sie kostengünstig ist.';
+      var sel = toggleWordSelection(toggleWordSelection(null, 6), 7);
+      var ph = phraseFromSelection(claim, sel);
+      var r = saveCardToStore(ts, d, { question: 'Q?', answer: 'A', wrongs: ['B'], falseClaim: claim, wrongPhrase: ph.phrase, wrongOccurrence: ph.occurrence });
+      var sw = r.concept.slides.filter(function (s) { return s.role === 'claim'; })[0];
+      var sc = r.concept.slides.filter(function (s) { return s.role === 'scan'; })[0];
+      var parts = claim.split(/(\s+)/);
+      return ph.phrase === 'kostengünstig ist' && sw && sw.is_bullshit === true && sc &&
+        evaluateTapError(sc, parts.indexOf('kostengünstig')) && !evaluateTapError(sc, parts.indexOf('Maßnahme'));
+    });
+    test('A.3 Ohne falsche Antworten: Antworten anderer Karten als Optionen; sonst klare Meldung', function () {
+      var ts = createEmptyStore(), d = ownDeck(ts);
+      var lonely = validateCard({ question: 'Q1?', answer: 'A1' }, d, null);
+      saveCardToStore(ts, d, { question: 'Q1?', answer: 'A1', wrongs: ['X'] });
+      saveCardToStore(ts, d, { question: 'Q2?', answer: 'A2', wrongs: ['Y'] });
+      var ok = validateCard({ question: 'Q3?', answer: 'A3' }, d, null);
+      var r = saveCardToStore(ts, d, { question: 'Q3?', answer: 'A3' });
+      var ch = r.concept.slides[1];
+      return lonely.length === 1 && /falsche Antwort/.test(lonely[0]) && ok.length === 0 &&
+        ch.options.length === 3 && ch.options.indexOf('A1') !== -1 && ch.options.indexOf('A2') !== -1 && ch.autoDistractors;
+    });
+    test('D.1 Karte bearbeiten: gleiche Slide-IDs, Lernstand bleibt, entfallene Varianten verschwinden', function () {
+      var ts = createEmptyStore(), d = ownDeck(ts);
+      var r = saveCardToStore(ts, d, { question: 'Q?', answer: 'A', wrongs: ['B'], falseClaim: 'Falsch ist das hier.' });
+      var choiceId = r.concept.slides[1].id, claimId = r.concept.slides[3].id;
+      ts.userComments[claimId] = [{ id: 'n', author: '@du', text: 'x' }];
+      ts.userComments[choiceId] = [{ id: 'm', author: '@du', text: 'bleibt' }];
+      ts.conceptStates[r.concept.id] = normalizeConceptState(r.concept.id, { stage: 2 });
+      var e = saveCardToStore(ts, d, { question: 'Neue Frage?', answer: 'A', wrongs: ['B', 'C'], falseClaim: '' }, r.concept.id);
+      return !e.created && e.concept.slides.length === 3 && e.concept.slides[1].id === choiceId && e.concept.slides[1].options.length === 3 &&
+        e.removed.indexOf(claimId) !== -1 && !ts.userComments[claimId] && ts.userComments[choiceId] &&
+        ts.conceptStates[r.concept.id].stage === 2 && e.concept.title === 'Neue Frage?' && d.concepts.length === 1;
+    });
+    test('D.2 Variante zu einem KI-Konzept: Quiz + Abruf dazu, keine zweite Erklärung', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, createDemoDeckSource(), { activate: true }).deck;
+      var c = d.concepts[0], before = c.slides.length;
+      var added = addVariantToConcept(ts, d, c, { question: 'Neue Frage?', answer: 'Antwort', wrongs: ['Falsch'] });
+      return added.length === 2 && c.slides.length === before + 2 && added.every(function (s) { return !s.builder && s.type !== 'info'; }) &&
+        c.slides.filter(function (s) { return s.type === 'info'; }).length === 1;
+    });
+    test('D.3 Einzelne Slide bearbeiten – mit Prüfung (Fehlerstelle, falsche Antworten)', function () {
+      var te = { type: 'tap_error', text: 'Der Hund bellt.', wrong_phrase: 'Hund', fix: '' };
+      var bad = applySlideEdit(te, { text: 'Die Katze miaut.', wrong_phrase: 'Hund' });
+      var good = applySlideEdit(te, { text: 'Die Katze miaut laut.', wrong_phrase: 'laut', fix: 'leise' });
+      var tc = { type: 'tap_choice', text: 'F?', options: ['a', 'b'], correct_index: 0 };
+      var noWrong = applySlideEdit(tc, { text: 'F?', answer: 'a', wrongs: ['', ' '] });
+      var sw = { type: 'swipe', text: 'T', is_bullshit: false };
+      applySlideEdit(sw, { text: 'Neu', is_bullshit: true, fix: 'f' });
+      return bad.length === 1 && te.text === 'Die Katze miaut laut.' && te.wrong_phrase === 'laut' && good.length === 0 &&
+        noWrong.length === 1 && tc.options.join() === 'a,b' && sw.is_bullshit === true && sw.text === 'Neu';
+    });
+    test('D.4 Löschen: Slide weg, letzte Slide nimmt das Konzept samt Lernstand mit', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true }).deck;
+      var c = d.concepts[0], s0 = c.slides[0];
+      ts.userComments[s0.id] = [{ id: 'x', text: 't' }];
+      recordAttemptInStore(ts, { conceptId: c.id, slideId: s0.id, type: s0.type, result: 'correct', now: 1, sessionId: 's' });
+      var r1 = deleteSlideFromStore(ts, d, c.id, s0.id);
+      deleteSlideFromStore(ts, d, c.id, c.slides[0].id);
+      var r3 = deleteSlideFromStore(ts, d, c.id, c.slides[0].id);
+      var own = ownDeck(ts);
+      var card = saveCardToStore(ts, own, { question: 'Q?', answer: 'A', wrongs: ['B'] });
+      var r4 = deleteSlideFromStore(ts, own, card.concept.id, card.concept.slides[1].id);
+      return !r1.conceptRemoved && !ts.userComments[s0.id] && r3.conceptRemoved && d.concepts.length === 1 &&
+        !ts.conceptStates[c.id] && ts.attempts.every(function (a) { return a.conceptId !== c.id; }) &&
+        r4.conceptRemoved && own.concepts.length === 0;
+    });
+    test('D.5 Falsche Stelle antippen: Bereich wächst/schrumpft, doppelte Wörter richtig zugeordnet', function () {
+      var t = 'Der Hund beißt den Hund';
+      var second = phraseFromSelection(t, toggleWordSelection(null, 4));
+      var grow = toggleWordSelection(toggleWordSelection(null, 1), 2);
+      var shrink = toggleWordSelection(grow, 1);
+      var back = selectionFromPhrase(t, 'Hund', 2);
+      return second.phrase === 'Hund' && second.occurrence === 2 && grow.start === 1 && grow.end === 2 &&
+        shrink.start === 2 && shrink.end === 2 && back.start === 4 && phraseFromSelection(t, grow).phrase === 'Hund beißt';
+    });
+    test('D.6 Neue Karte erscheint im laufenden Feed – ohne Neustart, auch deckübergreifend', function () {
+      var ts = createEmptyStore();
+      var a = importDeckIntoStore(ts, makeSyntheticDeck(1), { activate: true }).deck;
+      var b = ownDeck(ts);
+      var sel = new FeedSelector([a, b], ts, { nowFn: function () { return 1000; } });
+      var p1 = sel.next();
+      recordAttemptInStore(ts, { conceptId: p1.conceptId, slideId: p1.slide.id, type: p1.slide.type, result: 'correct', now: 1000, sessionId: 's' });
+      var idle = sel.next().done;
+      var card = saveCardToStore(ts, b, { question: 'Neu?', answer: 'Ja', wrongs: ['Nein'] });
+      var reg = sel.registerConcept(card.concept, b);
+      var p2 = sel.next();
+      return idle && reg && !p2.done && p2.conceptId === card.concept.id && p2.deckId === b.id;
+    });
+    test('D.7 Langer Druck: Menü „Bearbeiten · Variante · Löschen“ passt zur Slide', function () {
+      var ts = store;
+      var deck = getFeedDecks()[0];
+      var c = deck && deck.concepts[0];
+      if (!c) return false;
+      var item = { slide: c.slides[1] || c.slides[0], conceptId: c.id, deckId: deck.id, conceptTitle: c.title, resolved: false };
+      openSlideActions(item);
+      var labels = Array.prototype.map.call(actionsListEl.querySelectorAll('[data-slide-action]'), function (b) { return b.dataset.slideAction; }).join();
+      var open = isActionsOpen && actionsOverlayEl.classList.contains('is-open');
+      closeSlideActions();
+      var synth = itemContext({ slide: { id: 'cross::x', synthetic: true, type: 'tap_choice' } }) === null;
+      return open && (labels === 'edit-slide,add-variant,new-card,delete' || labels === 'edit-card,new-card,delete') && !isActionsOpen && synth && ts === store && LONG_PRESS_MS >= 400;
+    });
+    test('D.8 Sicherheit: Eingaben im Editor werden nur als Text gezeigt', function () {
+      var X = '"><img src=x onerror="window.__bfXss=1">';
+      openEditor({ mode: 'card-edit', deckId: 'x', conceptId: 'y', card: { question: X, answer: X, wrongs: [X], explanation: X, falseClaim: X + ' wort' } });
+      var bad = editorCardEl.querySelectorAll('img, script, [onerror]').length;
+      var kept = editorState.fields.answer === X && editorCardEl.querySelector('[data-field="answer"]').textContent === X;
+      closeEditor();
+      return bad === 0 && kept && !window.__bfXss;
+    });
+
+    test('D.9 Schreibfeld über der Tastatur: Weiter-Kette, Kacheln zeigen den ganzen Text', function () {
+      openEditor({ mode: 'card-new', deckId: '__NEW__', card: null });
+      var startsOnQuestion = composerKey === 'question' && composerEl.classList.contains('is-open');
+      composerInputEl.value = 'Eine ziemlich lange Frage, die früher im Feld abgeschnitten worden wäre?';
+      composerInputEl.dispatchEvent(new Event('input'));
+      var slotText = editorCardEl.querySelector('[data-field="question"]').textContent;
+      composerInputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      var movedOn = composerKey === 'answer' && composerInputEl.value === '';
+      var nextDown = new PointerEvent('pointerdown', { bubbles: true, cancelable: true });
+      composerNextBtn.dispatchEvent(nextDown);
+      composerDoneBtn.click();
+      var closed = composerKey === null && composerEl.classList.contains('is-hidden');
+      var kept = editorState.fields.question.length > 40;
+      closeEditor();
+      return startsOnQuestion && /abgeschnitten worden wäre\?$/.test(slotText) && movedOn && nextDown.defaultPrevented && closed && kept;
+    });
+    test('D.10 Tastaturhöhe: Schreibfeld sitzt direkt über der Tastatur (iOS und Android)', function () {
+      return keyboardOffset(812, 500, 0) === 312 && keyboardOffset(812, 500, 100) === 212 &&
+        keyboardOffset(812, 812, 0) === 0 && keyboardOffset(500, 500, 0) === 0 &&
+        /interactive-widget=resizes-content/.test(document.querySelector('meta[name="viewport"]').content);
     });
 
     renderTestResult(resCEl, 'C-Tests', checks);
