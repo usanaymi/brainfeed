@@ -1,0 +1,5615 @@
+(function () {
+  'use strict';
+
+  // =========================================================================
+  // 1. CONSTANTS, SAFE STORAGE & UTILITIES
+  // =========================================================================
+  var STORE_KEY = 'brainfeed_store_v2';
+  var TEST_TMP_KEY = 'brainfeed_test_tmp';
+  var STORE_VERSION = 2;
+  var DAY_MS = 86400000;
+  var FENCE = String.fromCharCode(96, 96, 96);
+
+  var ALLOWED_TYPES = { info: true, swipe: true, tap_error: true, tap_choice: true, recall: true, exam_task: true };
+  var TYPE_LABELS = {
+    info: 'Fakt',
+    swipe: 'Bullshit-Check',
+    tap_error: 'Fehler-Scan',
+    tap_choice: 'Quick-Choice',
+    recall: 'Freier Abruf',
+    exam_task: 'Jetzt auf Papier'
+  };
+  // B1: Formate, mit denen ein neues Konzept als Schätzfrage/These starten kann
+  var PRETEST_TYPES = { swipe: true, tap_choice: true, tap_error: true };
+  // B6/B9: selbst bewertete, freie Formate
+  var SELF_RATED_TYPES = { recall: true, exam_task: true };
+  // B5: Tageszeit der Prüfung (lokal) und Obergrenze neuer Konzepte pro Tag
+  var EXAM_HOUR = 8;
+  var MAX_NEW_PER_DAY = 20;
+  // C1: Feed-Sitzung endet nach Inaktivität; Checkpoint alle N Slides
+  var SESSION_IDLE_MS = 45 * 60000;
+  var CHECKPOINT_EVERY = 12;
+  // B2: Swipe-Schwellen (px): ab COMMIT zählt die Antwort, ab SURE gilt sie als sicher
+  var SWIPE_COMMIT_PX = 82;
+  var SWIPE_SURE_PX = 165;
+  var SETTINGS_KEY = 'brainfeed_settings_v1';
+
+  // C4: eine einzige Zuordnung für Wischen, Buttons, Randleuchten und Pfeiltasten
+  var SWIPE_MAP = { right: 'true', left: 'bullshit' };
+  function swipeDirIsBullshit(dir) { return (dir > 0 ? SWIPE_MAP.right : SWIPE_MAP.left) === 'bullshit'; }
+  function keyToSwipeDir(key) { return key === 'ArrowRight' ? 1 : (key === 'ArrowLeft' ? -1 : 0); }
+  // B2: kurz gewischt = unsicher, weit gewischt = sicher, zu kurz = keine Antwort
+  function swipeConfidence(absDx) { return absDx < SWIPE_COMMIT_PX ? null : (absDx >= SWIPE_SURE_PX ? 'sure' : 'unsure'); }
+
+  var STAGE_LABELS = {
+    0: { label: 'Nie gesehen', cls: 'pill-stage-0' },
+    1: { label: 'Wacklig', cls: 'pill-stage-1' },
+    2: { label: 'Im Aufbau', cls: 'pill-stage-2' },
+    3: { label: 'Sitzt', cls: 'pill-stage-3' }
+  };
+
+  var SafeStorage = (function () {
+    var mem = {};
+    return {
+      getItem: function (key) {
+        try {
+          var val = window.localStorage.getItem(key);
+          if (val !== null) return val;
+        } catch (e) {}
+        return Object.prototype.hasOwnProperty.call(mem, key) ? mem[key] : null;
+      },
+      setItem: function (key, value) {
+        var s = String(value);
+        mem[key] = s;
+        try { window.localStorage.setItem(key, s); } catch (e) {}
+        return true;
+      },
+      removeItem: function (key) {
+        delete mem[key];
+        try { window.localStorage.removeItem(key); } catch (e) {}
+      }
+    };
+  })();
+
+  function generateUUID() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID();
+      }
+    } catch (e) {}
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+      var r = (Math.random() * 16) | 0;
+      var v = c === 'x' ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatBold(str) {
+    return escapeHtml(str).replace(/\*\*(.+?)\*\*/g, '<span class="hl">$1</span>');
+  }
+
+  function normalizeWord(word) {
+    return String(word == null ? '' : word)
+      .trim()
+      .toLowerCase()
+      .replace(/^[^a-z0-9\u00e4\u00f6\u00fc\u00df]+|[^a-z0-9\u00e4\u00f6\u00fc\u00df]+$/gi, '');
+  }
+
+  function stripCodeFences(rawText) {
+    var s = String(rawText == null ? '' : rawText).trim();
+    if (s.indexOf(FENCE) === 0) {
+      var nl = s.indexOf('\n');
+      s = nl !== -1 ? s.slice(nl + 1) : s.slice(3);
+    }
+    s = s.trim();
+    if (s.length >= 3 && s.slice(-3) === FENCE) s = s.slice(0, -3);
+    return s.trim();
+  }
+
+  function copyToClipboard(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    var copied = false;
+    try { copied = document.execCommand('copy'); } catch (e) { copied = false; }
+    document.body.removeChild(ta);
+    if (!copied && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(function () {});
+    }
+  }
+
+  // =========================================================================
+  // 2. DEMO DECK (4 CONCEPTS, 15 SLIDES — KEIN ZEIGARNIK-MYTHOS, B8)
+  // =========================================================================
+  function createDemoDeckSource() {
+    return {
+      title: 'Kognitive Lernfallen – Demo',
+      concepts: [
+        {
+          id: 'c1',
+          title: 'Kompetenz-Illusion',
+          sourceRef: 'Kap. 1, S. 2–4',
+          slides: [
+            {
+              id: 'd1',
+              type: 'info',
+              text: 'Vertrautheit beim Lesen ist **kein Können**.',
+              subtext: 'Wenn du ein Skript dreimal liest, wirkt jeder Satz bekannt. Dein Gehirn verwechselt dieses leichte Wiedererkennen aber mit echtem, frei abrufbarem Wissen.',
+              sourceRef: 'Kap. 1, S. 2',
+              comments: [
+                { author: '@alltag', text: 'Wie ein Song im Radio: Mitsingen klappt sofort, aber ohne Musik fehlt dir die zweite Zeile.' },
+                { author: '@eselsbrücke', text: 'Wiedererkennen = passiv. Abrufen = Klausur.' }
+              ]
+            },
+            {
+              id: 'd2',
+              type: 'swipe',
+              text: 'Wenn sich ein Kapitel beim dritten Durchlesen völlig vertraut anfühlt, kannst du es in der Prüfung sicher frei reproduzieren.',
+              is_bullshit: true,
+              fix: 'Bullshit: Vertrautheit misst nur Wiedererkennung (Fluency), nicht die freie Abrufstärke ohne Vorlage.',
+              sourceRef: 'Kap. 1, S. 3',
+              comments: [
+                { author: '@einwand', text: 'Einmal lesen ist als Überblick gut – aber erst das Zuklappen zeigt, was wirklich sitzt.' },
+                { author: '@alltag', text: 'Deshalb scheitern viele trotz bunter Textmarker-Seiten.' }
+              ]
+            },
+            {
+              id: 'd3',
+              type: 'tap_choice',
+              text: 'Welche Lernhandlung entlarvt die Kompetenz-Illusion am schnellsten?',
+              options: [
+                'Die wichtigsten Sätze farbig markieren',
+                'Das Skript schließen und die Kernidee frei erklären',
+                'Das Kapitel direkt noch einmal langsam lesen'
+              ],
+              correct_index: 1,
+              fix: 'Nur das freie Abrufen ohne Vorlage trennt echtes Wissen von bloßer Vertrautheit.',
+              sourceRef: 'Kap. 1, S. 4',
+              comments: [
+                { author: '@eselsbrücke', text: 'Deckel zu = Realitätscheck.' },
+                { author: '@alltag', text: 'Ein kurzes Stocken beim Erklären ist Gold wert: Dort liegt die echte Lücke.' }
+              ]
+            },
+            {
+              id: 'd4',
+              type: 'recall',
+              prompt: 'Was ist die „Kompetenz-Illusion“ beim Lernen und wie durchbrichst du sie?',
+              answer: 'Man verwechselt flüssiges Wiedererkennen beim erneuten Lesen mit abrufbarem Wissen. Durchbrochen wird sie durch aktives Selbsttesten ohne Vorlage.',
+              keypoints: [
+                'Verwechslung von Vertrautheit mit Abrufstärke',
+                'Entsteht durch passives Wiederlesen oder Markieren',
+                'Gegenmittel: Skript schließen und frei abrufen'
+              ],
+              sourceRef: 'Kap. 1, S. 2–4',
+              comments: [
+                { author: '@alltag', text: 'Spätestens beim leeren Prüfungsblatt platzt die Illusion.' },
+                { author: '@eselsbrücke', text: 'Leicht beim Lesen = oft schwer in der Prüfung.' }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'c2',
+          title: 'Testing-Effekt (Active Recall)',
+          sourceRef: 'Kap. 2, S. 8–10',
+          slides: [
+            {
+              id: 'd5',
+              type: 'info',
+              text: 'Abfragen ist **Training**, keine bloße Messung.',
+              subtext: 'Jeder aktive Abruf aus dem Gedächtnis stärkt den neuronalen Pfad zur Information deutlich wirksamer als erneutes Nachlesen.',
+              sourceRef: 'Kap. 2, S. 8',
+              comments: [
+                { author: '@alltag', text: 'Darum vergisst du Fragen aus einer verhauenen Probeklausur oft monatelang nicht.' },
+                { author: '@eselsbrücke', text: 'Ein Test im Kopf ist kein Thermometer, sondern eine Hantel.' }
+              ]
+            },
+            {
+              id: 'd6',
+              type: 'tap_error',
+              text: 'Aktives Abrufen wirkt vor allem deshalb so stark, weil dein Gehirn den Stoff völlig mühelos kopiert.',
+              wrong_phrase: 'völlig mühelos',
+              fix: 'Gerade die aktive Anstrengung beim Rekonstruieren festigt die Gedächtnisspur.',
+              sourceRef: 'Kap. 2, S. 9',
+              comments: [
+                { author: '@eselsbrücke', text: 'Ohne Reibung im Kopf keine stabile Spur im Gedächtnis.' },
+                { author: '@einwand', text: 'Auch ein gescheiterter Abruf hilft – sofern die richtige Lösung direkt danach kommt.' }
+              ]
+            },
+            {
+              id: 'd7',
+              type: 'recall',
+              prompt: 'Warum schlägt der Testing-Effekt (Active Recall) wiederholtes Lesen deutlich?',
+              answer: 'Weil das aktive Rekonstruieren aus dem Gedächtnis die Gedächtnisspur selbst stabilisiert und Wissenslücken sofort sichtbar macht.',
+              keypoints: [
+                'Aktives Rekonstruieren stärkt den Abrufpfad',
+                'Tieferes Verarbeiten statt passivem Konsum',
+                'Deckt echte Wissenslücken unmittelbar auf'
+              ],
+              sourceRef: 'Kap. 2, S. 8–10',
+              comments: [
+                { author: '@eselsbrücke', text: 'Rausziehen trainiert stärker als Reinschütten.' },
+                { author: '@alltag', text: 'Selbst 30 Sekunden freies Erinnern schlagen 5 Minuten Nachlesen.' }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'c3',
+          title: 'Spacing-Effekt',
+          sourceRef: 'Kap. 3, S. 14–16',
+          slides: [
+            {
+              id: 'd8',
+              type: 'info',
+              text: 'Leichtes **Vergessen** macht dich langfristig stärker.',
+              subtext: 'Wer Lernzeit auf mehrere Tage verteilt (Spacing), muss beim nächsten Abruf minimal kämpfen. Genau diese erwünschte Schwierigkeit verankert Langzeitwissen.',
+              sourceRef: 'Kap. 3, S. 14',
+              comments: [
+                { author: '@alltag', text: 'Bulimielernen klappt vielleicht bis morgen früh – eine Woche später ist alles weg.' },
+                { author: '@eselsbrücke', text: '3×20 Minuten verteilt schlagen 1×60 Minuten am Stück.' }
+              ]
+            },
+            {
+              id: 'd9',
+              type: 'swipe',
+              text: 'Drei Stunden am Stück dasselbe Thema zu pauken erzeugt stabileres Langzeitwissen als je eine Stunde an drei verschiedenen Tagen.',
+              is_bullshit: true,
+              fix: 'Bullshit: Geblocktes Pauken erzeugt nur kurzfristige Vertrautheit. Verteilte Wiederholung (Spacing) gewinnt langfristig klar.',
+              sourceRef: 'Kap. 3, S. 15',
+              comments: [
+                { author: '@einwand', text: 'Deshalb hebt BrainFeed Lernstufen nicht innerhalb derselben Sitzung an.' },
+                { author: '@alltag', text: 'Schlaf zwischen den Sitzungen wirkt wie ein kostenloser Speicher-Boost.' }
+              ]
+            },
+            {
+              id: 'd10',
+              type: 'tap_choice',
+              text: 'Warum hebt BrainFeed ein Konzept innerhalb derselben Sitzung nicht auf die nächste Stufe?',
+              options: [
+                'Weil die App sonst zu wenige Slides hat',
+                'Weil erst ein Abruf nach zeitlichem Abstand echtes Behalten zeigt',
+                'Weil man pro Tag nur ein Konzept lernen darf'
+              ],
+              correct_index: 1,
+              fix: 'Kurzzeit-Wiederholung testet nur das Arbeitsgedächtnis; erst zeitlicher Abstand prüft langfristige Abrufstärke.',
+              sourceRef: 'Kap. 3, S. 15',
+              comments: [
+                { author: '@eselsbrücke', text: 'Heute gewusst = Kurzzeit. Morgen gewusst = Langzeit.' },
+                { author: '@einwand', text: 'Wiederholungen in der Sitzung helfen trotzdem beim ersten Festigen.' }
+              ]
+            },
+            {
+              id: 'd11',
+              type: 'recall',
+              prompt: 'Warum wirkt der Spacing-Effekt besser als geblocktes Lernen am Stück?',
+              answer: 'Zwischen den Sitzungen setzt leichtes Vergessen ein. Der erneute Abruf erfordert mehr Anstrengung und verankert das Wissen stabiler im Langzeitgedächtnis.',
+              keypoints: [
+                'Zeitliche Abstände erzeugen leichtes Vergessen',
+                'Erneuter Abruf wird zur erwünschten Schwierigkeit',
+                'Stabilere Konsolidierung im Langzeitgedächtnis'
+              ],
+              sourceRef: 'Kap. 3, S. 14–16',
+              comments: [
+                { author: '@alltag', text: 'Lieber kurz und verteilt als ein einziger Marathon.' },
+                { author: '@eselsbrücke', text: 'Pause + Abruf = Langzeitkleber.' }
+              ]
+            },
+            {
+              id: 'd15',
+              type: 'exam_task',
+              task: 'Du hast 6 Tage bis zur Klausur und 3 Kapitel Stoff. Skizziere einen Lernplan, der Spacing und Abruf nutzt, und begründe ihn in zwei Sätzen.',
+              solution: 'Jedes Kapitel früh einmal einführen (Tag 1–3), dann in wachsenden Abständen wiederholen (z. B. +1, +2 Tage), jede Einheit mit freiem Abruf statt Lesen. Begründung: Abstände erzeugen erwünschtes Vergessen, der Abruf festigt die Gedächtnisspur.',
+              rubric: [
+                'Kapitel verteilt statt geblockt',
+                'Wachsende Abstände zwischen Wiederholungen',
+                'Abruf statt Wiederlesen',
+                'Begründung über Vergessen und Abruf'
+              ],
+              sourceRef: 'Kap. 3, S. 16',
+              comments: [
+                { author: '@einwand', text: 'Am Vortag nur noch abrufen, nichts Neues mehr anfangen.' }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'c4',
+          title: 'Interleaving (Verschachteln)',
+          sourceRef: 'Kap. 4, S. 20–22',
+          slides: [
+            {
+              id: 'd12',
+              type: 'info',
+              text: 'Themen **mischen** schlägt stumpfen Block-Autopilot.',
+              subtext: 'Beim Interleaving wechselst du zwischen verwandten Konzepten. Das fühlt sich kurz anstrengender an, trainiert aber genau die Auswahl der richtigen Strategie in der Klausur.',
+              sourceRef: 'Kap. 4, S. 20',
+              comments: [
+                { author: '@alltag', text: 'In der Klausur steht über Aufgabe 3 ja auch nicht drüber, welches Kapitel gemeint ist.' },
+                { author: '@eselsbrücke', text: 'Blocken trainiert Ausführung, Mischen trainiert Erkennen.' }
+              ]
+            },
+            {
+              id: 'd13',
+              type: 'tap_error',
+              text: 'Interleaving verhindert den Autopilot-Modus, indem man zwanzig identische Aufgaben direkt hintereinander löst.',
+              wrong_phrase: 'identische',
+              fix: 'Interleaving mischt gezielt verschiedene Aufgabentypen oder Konzepte, statt identische Aufgaben zu blocken.',
+              sourceRef: 'Kap. 4, S. 21',
+              comments: [
+                { author: '@einwand', text: 'Genau deshalb zeigt BrainFeed nie dasselbe Konzept zweimal direkt hintereinander.' },
+                { author: '@alltag', text: 'Beim Sport trainiert man auch nicht nur einen einzigen Schlag 200-mal am Stück.' }
+              ]
+            },
+            {
+              id: 'd14',
+              type: 'recall',
+              prompt: 'Was ist Interleaving und warum bereitet es besser auf echte Prüfungen vor?',
+              answer: 'Interleaving mischt verschiedene Themen oder Aufgabentypen statt sie geblockt zu üben. Dadurch trainiert man das Erkennen und Auswählen der passenden Methode.',
+              keypoints: [
+                'Mischen verwandter Themen/Aufgabentypen',
+                'Verhindert mechanischen Autopilot',
+                'Trainiert Strategieauswahl wie in der Klausur'
+              ],
+              sourceRef: 'Kap. 4, S. 20–22',
+              comments: [
+                { author: '@eselsbrücke', text: 'Erst erkennen, welches Werkzeug passt – dann anwenden.' },
+                { author: '@alltag', text: 'Fühlt sich beim Üben schwerer an, bringt aber bessere Noten.' }
+              ]
+            }
+          ]
+        }
+      ]
+    };
+  }
+
+  // =========================================================================
+  // 3. A3 PROMPTS & EXAMPLES
+  // =========================================================================
+  var IMPORT_PROMPT = [
+    'Erstelle aus dem angehängten Skript (PDF) ein Lerndeck für die App BrainFeed.',
+    'Antworte AUSSCHLIESSLICH mit gültigem JSON, ohne Erklärtext.',
+    '',
+    'VORGEHEN:',
+    '1. Lies das Skript vollständig. Liste zuerst in "conceptList" ALLE prüfungsrelevanten Konzepte mit Skriptstelle (Kapitel und Seite). Lass Organisatorisches, Gliederung und Literaturlisten weg.',
+    '2. Erstelle dann in "concepts" zu JEDEM Eintrag der Liste die Slides, mit derselben "id".',
+    '3. Ist das Skript zu groß für eine Antwort, bearbeite nur ganze Kapitel vollständig und nenne die offenen Kapitel in "remaining". Sonst bleibt "remaining" leer.',
+    '',
+    'PFLICHTREGELN:',
+    '- Verwende ausschließlich Inhalte aus dem Skript. Erfinde nichts dazu.',
+    '- Je Konzept mindestens 3 Slides: genau 1x "info", mindestens 1x "swipe", "tap_error" oder "tap_choice", mindestens 1x "recall".',
+    '- Frage vor Erklärung: Mindestens eine "swipe"- oder "tap_choice"-Slide pro Konzept muss sich auch OHNE Vorwissen als Schätzfrage oder These beantworten lassen. Die "info"-Slide ist die Auflösung dazu.',
+    '- Wechsle die Wiedererkennen-Typen ab. Bei "swipe" mische wahre und falsche Aussagen.',
+    '- "wrong_phrase" ist die falsche Stelle aus "text" (1 bis 4 aufeinanderfolgende Wörter, exakt wie im Text). Kommt die Phrase mehrfach vor, gib mit "wrong_occurrence" an, das wievielte Vorkommen gemeint ist (ab 1).',
+    '- "correct_index" zählt ab 0.',
+    '- "answer" hat höchstens 400 Zeichen, "keypoints" 2 bis 4 Stichpunkte.',
+    '- Jede Slide bekommt "sourceRef" mit der genauen Skriptstelle.',
+    '- Alle Konzept-IDs und alle Slide-IDs sind im ganzen JSON eindeutig.',
+    '',
+    'KLAUSURNAHE AUFGABEN (wenn das Skript Rechenwege, Fälle oder Argumentationen enthält):',
+    '- Ergänze je passendem Konzept 1 Slide "exam_task" im Format der Klausur, mit "task", ausführlicher Musterlösung "solution" und 2 bis 5 Bewertungspunkten "rubric".',
+    '- Anwendungsfälle als "swipe", "tap_choice" oder "tap_error" markierst du mit "apply": true. Sie erscheinen erst ab Lernstufe 2.',
+    '',
+    'SCHEMA:',
+    '{',
+    '  "title": "Titel des Decks",',
+    '  "conceptList": [ { "id": "c1", "title": "Konzeptname", "sourceRef": "Kap. 1.1, S. 3" } ],',
+    '  "concepts": [',
+    '    {',
+    '      "id": "c1",',
+    '      "title": "Konzeptname",',
+    '      "sourceRef": "Kap. 1.1, S. 3",',
+    '      "slides": [',
+    '        { "id": "c1s1", "type": "info", "text": "Kernpunkt mit **Fokus**", "subtext": "Kurze Erklärung.", "comments": [ { "author": "@eselsbruecke", "text": "Merksatz" } ] },',
+    '        { "id": "c1s2", "type": "swipe", "text": "Prüfaussage.", "is_bullshit": true, "fix": "Korrektur in 1 Satz." },',
+    '        { "id": "c1s3", "type": "tap_error", "text": "Satz mit einer völlig falschen Stelle.", "wrong_phrase": "völlig falschen", "fix": "Korrektur." },',
+    '        { "id": "c1s4", "type": "tap_choice", "text": "Frage?", "options": ["A", "B", "C"], "correct_index": 0, "fix": "Begründung." },',
+    '        { "id": "c1s5", "type": "recall", "prompt": "Offene Frage?", "answer": "Kompakte Musterlösung.", "keypoints": ["Kernpunkt 1", "Kernpunkt 2"] },',
+    '        { "id": "c1s6", "type": "exam_task", "task": "Klausuraufgabe (optional).", "solution": "Musterlösung mit Rechenweg.", "rubric": ["Schritt 1", "Schritt 2"] }',
+    '      ]',
+    '    }',
+    '  ],',
+    '  "remaining": ""',
+    '}'
+  ].join('\n');
+
+  var STEP1_EXAMPLE = JSON.stringify([
+    { id: 'c1', title: 'Verwaltungsakt (§ 35 VwVfG)', sourceRef: 'Kap. 1.1, S. 2' },
+    { id: 'c2', title: 'Verhältnismäßigkeitsprinzip', sourceRef: 'Kap. 1.2, S. 6' }
+  ], null, 2);
+
+  var STEP2_EXAMPLE = JSON.stringify({
+    conceptList: [{ id: 'c1', title: 'Beispiel', sourceRef: 'Kap. 1' }],
+    title: 'Verwaltungsrecht – Grundlagen',
+    concepts: [
+      {
+        id: 'c1',
+        title: 'Verwaltungsakt (§ 35 VwVfG)',
+        sourceRef: 'Kap. 1.1, S. 2',
+        slides: [
+          {
+            id: 'vr1',
+            type: 'info',
+            text: 'Ein **Verwaltungsakt** regelt einen Einzelfall mit Außenwirkung.',
+            subtext: 'Nach § 35 S. 1 VwVfG handelt eine Behörde hoheitlich auf dem Gebiet des öffentlichen Rechts mit unmittelbarer Rechtswirkung nach außen.',
+            sourceRef: 'Kap. 1.1, S. 2',
+            comments: [{ author: '@alltag', text: 'Klassiker: Bußgeldbescheid, Baugenehmigung oder Prüfungsbescheid.' }]
+          },
+          {
+            id: 'vr2',
+            type: 'tap_error',
+            text: 'Ein Verwaltungsakt entfaltet grundsätzlich nur verwaltungsinterne Innenwirkung gegenüber der Behörde.',
+            wrong_phrase: 'verwaltungsinterne Innenwirkung',
+            fix: 'Ein Verwaltungsakt ist zwingend auf unmittelbare Rechtswirkung nach außen (Außenwirkung) gerichtet.',
+            sourceRef: 'Kap. 1.1, S. 3',
+            comments: []
+          },
+          {
+            id: 'vr3',
+            type: 'recall',
+            prompt: 'Nenne die wesentlichen Merkmale eines Verwaltungsakts nach § 35 S. 1 VwVfG.',
+            answer: 'Hoheitliche Maßnahme einer Behörde auf dem Gebiet des öffentlichen Rechts zur Regelung eines Einzelfalls mit unmittelbarer Rechtswirkung nach außen.',
+            keypoints: ['Hoheitliche Maßnahme einer Behörde', 'Öffentliches Recht', 'Regelung eines Einzelfalls', 'Unmittelbare Außenwirkung'],
+            sourceRef: 'Kap. 1.1, S. 2',
+            comments: []
+          }
+        ]
+      },
+      {
+        id: 'c2',
+        title: 'Verhältnismäßigkeitsprinzip',
+        sourceRef: 'Kap. 1.2, S. 6',
+        slides: [
+          {
+            id: 'vr4',
+            type: 'info',
+            text: 'Vier Stufen: Zweck, **geeignet**, **erforderlich**, **angemessen**.',
+            subtext: 'Jeder staatliche Eingriff in Grundrechte muss dieses Prüfungsschema vollständig bestehen.',
+            sourceRef: 'Kap. 1.2, S. 6',
+            comments: [{ author: '@eselsbrücke', text: 'Z-G-E-A: Zweck, Geeignet, Erforderlich, Angemessen.' }]
+          },
+          {
+            id: 'vr5',
+            type: 'tap_choice',
+            text: 'Wann gilt eine Maßnahme als „erforderlich“?',
+            options: [
+              'Wenn sie den Zweck irgendwie fördert',
+              'Wenn kein milderes, gleich wirksames Mittel existiert',
+              'Wenn die Behörde sie kostengünstig findet'
+            ],
+            correct_index: 1,
+            fix: 'Erforderlichkeit verlangt das mildeste unter allen gleich wirksamen Mitteln.',
+            sourceRef: 'Kap. 1.2, S. 7',
+            comments: []
+          },
+          {
+            id: 'vr6',
+            type: 'recall',
+            prompt: 'Wie lautet das 4-stufige Prüfungsschema der Verhältnismäßigkeit?',
+            answer: '1. Legitimer Zweck, 2. Geeignetheit, 3. Erforderlichkeit (mildestes gleich wirksames Mittel), 4. Angemessenheit (Verhältnismäßigkeit i.e.S.).',
+            keypoints: ['Legitimer Zweck', 'Geeignetheit', 'Erforderlichkeit', 'Angemessenheit'],
+            sourceRef: 'Kap. 1.2, S. 6',
+            comments: []
+          }
+        ]
+      }
+    ]
+  }, null, 2);
+
+  // =========================================================================
+  // 4. DATA MODEL (A1) & LEARNING ENGINE (A2)
+  // =========================================================================
+  function createEmptyStore() {
+    return {
+      version: STORE_VERSION,
+      activeDeckId: null,
+      decks: [],
+      conceptStates: {},
+      slideSeenAt: {},
+      userComments: {},
+      attempts: [],
+      savedRetries: {}
+    };
+  }
+
+  function normalizeTimestamp(v) {
+    if (v === null || v === undefined || v === '') return null;
+    if (typeof v === 'number' && isFinite(v)) return v;
+    var p = Date.parse(v);
+    return isFinite(p) ? p : null;
+  }
+
+  function normalizeConceptState(conceptId, raw) {
+    var st = {
+      conceptId: conceptId,
+      stage: 0,
+      dueAt: null,
+      lastSeenAt: null,
+      lastProgressAt: null,
+      lastSessionId: null,
+      intervalMs: null,
+      huh: false,
+      saved: false,
+      sureWrong: false,
+      pendingNextSession: false,
+      deferredSessionId: null
+    };
+    if (!raw || typeof raw !== 'object') return st;
+    var stageNum = Number(raw.stage);
+    st.stage = (Math.floor(stageNum) === stageNum && stageNum >= 0 && stageNum <= 3) ? stageNum : 0;
+    st.dueAt = normalizeTimestamp(raw.dueAt);
+    st.lastSeenAt = normalizeTimestamp(raw.lastSeenAt);
+    st.lastProgressAt = normalizeTimestamp(raw.lastProgressAt);
+    st.lastSessionId = (typeof raw.lastSessionId === 'string' && raw.lastSessionId) ? raw.lastSessionId : null;
+    st.intervalMs = (typeof raw.intervalMs === 'number' && isFinite(raw.intervalMs) && raw.intervalMs > 0) ? raw.intervalMs : null;
+    st.huh = Boolean(raw.huh);
+    st.saved = Boolean(raw.saved);
+    st.sureWrong = Boolean(raw.sureWrong);
+    st.pendingNextSession = Boolean(raw.pendingNextSession);
+    st.deferredSessionId = (typeof raw.deferredSessionId === 'string' && raw.deferredSessionId) ? raw.deferredSessionId : null;
+    return st;
+  }
+
+  function ensureConceptState(targetStore, conceptId) {
+    if (!targetStore.conceptStates || typeof targetStore.conceptStates !== 'object') {
+      targetStore.conceptStates = {};
+    }
+    targetStore.conceptStates[conceptId] = normalizeConceptState(conceptId, targetStore.conceptStates[conceptId]);
+    return targetStore.conceptStates[conceptId];
+  }
+
+  // ---- B5: Prüfungsdatum ----------------------------------------------------
+  /** Prüfungszeitpunkt eines Decks (lokal, EXAM_HOUR Uhr) oder null. */
+  function examAtForDeck(deck) {
+    if (!deck || typeof deck.examDate !== 'string') return null;
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(deck.examDate);
+    if (!m) return null;
+    var d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), EXAM_HOUR, 0, 0, 0);
+    return isFinite(d.getTime()) ? d.getTime() : null;
+  }
+
+  /** Keine Fälligkeit hinter der Prüfung: zu späte Termine rücken auf die Mitte der Restzeit. */
+  function clampDueToExam(dueAt, now, examAt) {
+    if (dueAt === null || !examAt || now >= examAt || dueAt < examAt) return dueAt;
+    return now + Math.floor((examAt - now) / 2);
+  }
+
+  function findDeckForConcept(targetStore, conceptId) {
+    var decks = (targetStore && targetStore.decks) || [];
+    for (var i = 0; i < decks.length; i++) {
+      var cs = decks[i].concepts || [];
+      for (var j = 0; j < cs.length; j++) if (cs[j].id === conceptId) return decks[i];
+    }
+    return null;
+  }
+
+  function startOfLocalDay(ms) {
+    var d = new Date(ms);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  }
+
+  /**
+   * B5: Lernplan bis zur Prüfung. Neue Konzepte werden über die Lerntage verteilt,
+   * der letzte Tag vor der Prüfung bleibt fürs Wiederholen.
+   */
+  function computeExamPlan(deck, targetStore, nowMs) {
+    var examAt = examAtForDeck(deck);
+    if (!examAt) return null;
+    var now = typeof nowMs === 'number' ? nowMs : Date.now();
+    var concepts = deck.concepts || [];
+    var newCount = 0, openCount = 0;
+    for (var i = 0; i < concepts.length; i++) {
+      var st = ensureConceptState(targetStore, concepts[i].id);
+      if (st.stage === 0) newCount++;
+      if (st.stage < 3) openCount++;
+    }
+    if (now >= examAt) {
+      return { examAt: examAt, past: true, daysLeft: 0, learnDays: 0, newCount: newCount, openCount: openCount, newPerDay: 0, introducedToday: 0, tooTight: false };
+    }
+    var daysLeft = Math.round((startOfLocalDay(examAt) - startOfLocalDay(now)) / DAY_MS);
+    var learnDays = Math.max(0, daysLeft - 1) + (daysLeft <= 1 ? 1 : 0);
+    var introducedToday = countIntroducedOnDay(deck, targetStore, now);
+    var toPlace = newCount + introducedToday;
+    var newPerDay = learnDays > 0 ? Math.ceil(toPlace / learnDays) : toPlace;
+    var tooTight = (newCount > 0 && daysLeft < 1) || newPerDay > MAX_NEW_PER_DAY || (openCount > 0 && daysLeft < 1);
+    return {
+      examAt: examAt, past: false, daysLeft: daysLeft, learnDays: learnDays,
+      newCount: newCount, openCount: openCount, newPerDay: newPerDay,
+      introducedToday: introducedToday, tooTight: tooTight
+    };
+  }
+
+  /** Anzahl der Konzepte eines Decks, deren allererster Versuch am Kalendertag von nowMs lag. */
+  function countIntroducedOnDay(deck, targetStore, nowMs) {
+    var ids = {};
+    (deck.concepts || []).forEach(function (c) { ids[c.id] = true; });
+    var first = {};
+    var list = targetStore.attempts || [];
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
+      if (!ids[a.conceptId] || a.special) continue;
+      if (first[a.conceptId] === undefined || a.timestamp < first[a.conceptId]) first[a.conceptId] = a.timestamp;
+    }
+    var day = startOfLocalDay(nowMs), n = 0;
+    Object.keys(first).forEach(function (cid) { if (startOfLocalDay(first[cid]) === day) n++; });
+    return n;
+  }
+
+  function describeExamPlan(plan) {
+    if (!plan) return '';
+    if (plan.past) return 'Prüfungstermin ist vorbei.';
+    var dayTxt = plan.daysLeft === 0 ? 'Prüfung heute' : (plan.daysLeft === 1 ? 'Prüfung morgen' : 'Noch ' + plan.daysLeft + ' Tage');
+    if (plan.tooTight) {
+      return 'Zeit wird knapp: ' + plan.openCount + ' ' + (plan.openCount === 1 ? 'Konzept ist' : 'Konzepte sind') +
+        ' noch offen (' + plan.newCount + ' davon nie gesehen). ' + dayTxt + ' – realistisch schaffst du nicht alles. Setz Schwerpunkte.';
+    }
+    return dayTxt + ' · ' + plan.openCount + ' offen · ' +
+      (plan.newCount > 0 ? 'bis zu ' + plan.newPerDay + ' neue pro Tag' : 'alles eingeführt, jetzt festigen');
+  }
+
+  /**
+   * A2-Übergangsfunktion, rein und deterministisch.
+   * Erweiterungen: B1 (Vorab-Frage wirkt nicht negativ), B2 (unsicher hebt keine Stufe,
+   * sicher+falsch merkt sich Vorrang), B5 (Intervalle enden vor der Prüfung).
+   */
+  function applyAttempt(state, attempt, nowMs, sessionId, options) {
+    var opts = options || {};
+    var next = normalizeConceptState(state.conceptId, state);
+    var now = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs : Date.now();
+    var sess = sessionId || null;
+    var res = attempt && attempt.result;
+    var type = attempt && attempt.type;
+    var conf = (attempt && attempt.confidence) || '';
+    var examAt = opts.examAt || null;
+
+    function schedule(intervalMs, progress) {
+      var due = clampDueToExam(now + intervalMs, now, examAt);
+      next.dueAt = due;
+      if (progress) {
+        next.lastProgressAt = now;
+        next.lastSessionId = sess;
+        next.intervalMs = due - now;
+      }
+    }
+    // Erforderlicher Abstand für einen Aufstieg; verkürzt sich mit, wenn B5 die Intervalle kürzt
+    function requiredGap(std) {
+      if (next.intervalMs && next.intervalMs < std) return Math.min(std, Math.max(next.intervalMs, 4 * 3600000));
+      return std;
+    }
+    function extendIfDue() {
+      if (next.dueAt !== null && next.dueAt <= now) {
+        next.dueAt = clampDueToExam(Math.max((next.lastProgressAt || now) + DAY_MS, now + DAY_MS), now, examAt);
+      }
+    }
+
+    next.lastSeenAt = now;
+    next.pendingNextSession = false;
+    next.deferredSessionId = null;
+
+    // B1: Die Schätzfrage vor der Erklärung führt das Konzept ein, ein Fehler zählt nicht negativ.
+    if (attempt && attempt.pretest) {
+      if (next.stage === 0) {
+        next.stage = 1;
+        schedule(DAY_MS, true);
+      }
+      return next;
+    }
+
+    if (res === 'wrong' || res === 'unknown') {
+      next.stage = 1;
+      next.sureWrong = (res === 'wrong' && conf === 'sure');
+      schedule(DAY_MS, true);
+      return next;
+    }
+
+    if (res === 'correct') {
+      next.sureWrong = false;
+      if (next.stage === 0) {
+        next.stage = 1;
+        schedule(DAY_MS, true);
+        return next;
+      }
+
+      // Same-session repetitions are logged but NEVER raise stage
+      if (sess && next.lastSessionId && next.lastSessionId === sess) {
+        return next;
+      }
+
+      // B2: Ab Stufe 1 hebt "richtig, aber unsicher" keine Stufe – baldige Kontrolle statt Aufstieg
+      if (conf === 'unsure') {
+        next.dueAt = clampDueToExam(now + DAY_MS, now, examAt);
+        return next;
+      }
+
+      var elapsed = now - (next.lastProgressAt || 0);
+
+      if (next.stage === 1) {
+        if (elapsed >= requiredGap(DAY_MS)) {
+          next.stage = 2;
+          schedule(3 * DAY_MS, true);
+        } else {
+          extendIfDue();
+        }
+        return next;
+      }
+
+      if (next.stage === 2) {
+        if (elapsed >= requiredGap(2 * DAY_MS)) {
+          // Freier Abruf (recall) oder selbst bewertete Klausuraufgabe (B6) heben auf Stufe 3
+          if (SELF_RATED_TYPES[type]) {
+            next.stage = 3;
+            schedule(7 * DAY_MS, true);
+          } else {
+            next.stage = 2;
+            schedule(3 * DAY_MS, true);
+          }
+        } else {
+          extendIfDue();
+        }
+        return next;
+      }
+
+      if (next.stage === 3) {
+        if (elapsed >= requiredGap(DAY_MS)) {
+          next.stage = 3;
+          schedule(7 * DAY_MS, true);
+        } else {
+          extendIfDue();
+        }
+        return next;
+      }
+    }
+
+    return next;
+  }
+
+  function recordAttemptInStore(targetStore, params) {
+    var now = (typeof params.now === 'number' && isFinite(params.now)) ? params.now : Date.now();
+    var sess = params.sessionId !== undefined ? params.sessionId : currentSessionId;
+    var attempt = {
+      id: generateUUID(),
+      conceptId: params.conceptId,
+      slideId: params.slideId,
+      timestamp: now,
+      type: params.type,
+      result: params.result,
+      confidence: params.confidence || ''
+    };
+    if (params.pretest) attempt.pretest = true;
+    if (params.special) attempt.special = params.special;
+    if (!Array.isArray(targetStore.attempts)) targetStore.attempts = [];
+    targetStore.attempts.push(attempt);
+
+    var curr = ensureConceptState(targetStore, params.conceptId);
+    // C3: Sonder-Slides werden protokolliert, verändern aber den Lernplan nicht
+    if (params.special) return { attempt: attempt, state: curr, prevStage: curr.stage };
+
+    var examAt = params.examAt !== undefined ? params.examAt : examAtForDeck(findDeckForConcept(targetStore, params.conceptId));
+    var updated = applyAttempt(curr, attempt, now, sess, { examAt: examAt });
+    targetStore.conceptStates[params.conceptId] = updated;
+    return { attempt: attempt, state: updated, prevStage: curr.stage };
+  }
+
+  // ---- B7: Fortschritt je Deck ------------------------------------------------
+  function computeDeckProgress(deck, targetStore) {
+    var out = { never: 0, shaky: 0, building: 0, solid: 0, total: 0, mastery: 0 };
+    if (!deck || !Array.isArray(deck.concepts)) return out;
+    var sum = 0;
+    for (var i = 0; i < deck.concepts.length; i++) {
+      var st = ensureConceptState(targetStore, deck.concepts[i].id);
+      out.total++;
+      sum += st.stage;
+      if (st.stage === 0) out.never++;
+      else if (st.stage === 1) out.shaky++;
+      else if (st.stage === 2) out.building++;
+      else out.solid++;
+    }
+    out.mastery = out.total > 0 ? sum / (3 * out.total) : 0;
+    return out;
+  }
+
+  // ---- B9: Abrufquote ---------------------------------------------------------
+  function isoWeekKey(ms) {
+    var d = new Date(ms);
+    var t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+    var day = t.getUTCDay() || 7;
+    t.setUTCDate(t.getUTCDate() + 4 - day);
+    var yearStart = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+    var week = Math.ceil(((t - yearStart) / DAY_MS + 1) / 7);
+    return { key: t.getUTCFullYear() + '-W' + ('0' + week).slice(-2), label: 'KW ' + week + '/' + t.getUTCFullYear() };
+  }
+
+  /**
+   * Anteil richtiger erster Antworten auf Konzepte, die mindestens 2 Tage nicht gesehen wurden.
+   * Freier Abruf (selbst bewertet) und Auswahlformate getrennt, je Kalenderwoche mit Fallzahl.
+   */
+  function computeRecallRate(deck, targetStore) {
+    var ids = {};
+    (deck && deck.concepts || []).forEach(function (c) { ids[c.id] = true; });
+    var list = (targetStore.attempts || []).filter(function (a) { return ids[a.conceptId]; })
+      .slice().sort(function (a, b) { return a.timestamp - b.timestamp; });
+    var lastSeen = {}, weeks = {}, order = [];
+    var total = { free: { n: 0, correct: 0 }, choice: { n: 0, correct: 0 } };
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
+      var prev = lastSeen[a.conceptId];
+      lastSeen[a.conceptId] = a.timestamp;
+      if (a.special || a.pretest || prev === undefined) continue;
+      if (a.timestamp - prev < 2 * DAY_MS) continue;
+      var wk = isoWeekKey(a.timestamp);
+      if (!weeks[wk.key]) {
+        weeks[wk.key] = { key: wk.key, label: wk.label, free: { n: 0, correct: 0 }, choice: { n: 0, correct: 0 } };
+        order.push(wk.key);
+      }
+      var bucket = SELF_RATED_TYPES[a.type] ? 'free' : 'choice';
+      weeks[wk.key][bucket].n++;
+      total[bucket].n++;
+      if (a.result === 'correct') { weeks[wk.key][bucket].correct++; total[bucket].correct++; }
+    }
+    return { weeks: order.map(function (k) { return weeks[k]; }), total: total };
+  }
+
+  // =========================================================================
+  // 5. MILESTONE A5: INTELLIGENT FEED SELECTION ENGINE (FeedSelector)
+  // =========================================================================
+  function shuffleChoiceOptions(options, correctIndex, rngFn) {
+    var rng = typeof rngFn === 'function' ? rngFn : Math.random;
+    var indices = [];
+    for (var i = 0; i < options.length; i++) indices.push(i);
+    for (var j = indices.length - 1; j > 0; j--) {
+      var k = Math.floor(rng() * (j + 1));
+      var tmp = indices[j];
+      indices[j] = indices[k];
+      indices[k] = tmp;
+    }
+    var displayOptions = indices.map(function (origIdx) { return options[origIdx]; });
+    var displayCorrectIndex = indices.indexOf(correctIndex);
+    return { displayOptions: displayOptions, displayCorrectIndex: displayCorrectIndex };
+  }
+
+  function stripMarkup(str) {
+    return String(str == null ? '' : str).replace(/\*\*(.+?)\*\*/g, '$1').trim();
+  }
+
+  /**
+   * Deterministischer Feed-Selektor (A5), injizierbar mit nowFn und rngFn.
+   * Nimmt ein Deck oder eine Liste aktiver Decks (C1) und wendet die Regeln deckübergreifend an.
+   */
+  function FeedSelector(deckOrDecks, storeRef, options) {
+    var opts = options || {};
+    var decks = Array.isArray(deckOrDecks) ? deckOrDecks.filter(Boolean) : (deckOrDecks ? [deckOrDecks] : []);
+    this.decks = decks;
+    if (decks.length === 1) {
+      this.deck = decks[0];
+    } else {
+      var merged = [];
+      for (var di = 0; di < decks.length; di++) merged = merged.concat(decks[di].concepts || []);
+      this.deck = { id: 'feed:multi', concepts: merged };
+    }
+    this.conceptDeck = {};
+    for (var dj = 0; dj < decks.length; dj++) {
+      var dcs = decks[dj].concepts || [];
+      for (var dk = 0; dk < dcs.length; dk++) this.conceptDeck[dcs[dk].id] = decks[dj];
+    }
+    this.store = storeRef;
+    this.nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : function () { return Date.now(); };
+    this.rngFn = typeof opts.rngFn === 'function' ? opts.rngFn : Math.random;
+    this.freePractice = Boolean(opts.freePractice);
+    this.sessionId = opts.sessionId || null;
+    this.specials = Boolean(opts.specials);
+
+    this.servedCount = 0;
+    this.lastConceptId = null;
+    this.lastServedType = null;
+    this.nonNewStreak = 0;
+    this.sessionRetries = [];
+    this.infoOnlyDoneConceptIds = {};
+    this.freePracticeServed = {};
+    this.pretestedIds = {};
+    this.newStartedIds = {};
+    this.nextSpecialAt = this.specials ? this._randomSpecialGap() : Infinity;
+
+    // FIX 4 (A5): Rescue persisted mid-session retries from previous reload (F5)
+    if (this.store) {
+      if (!this.store.savedRetries || typeof this.store.savedRetries !== 'object') {
+        this.store.savedRetries = {};
+      }
+      var keys = [this.deck.id].concat(decks.map(function (d) { return d.id; }));
+      for (var ki = 0; ki < keys.length; ki++) {
+        var rescued = this.store.savedRetries[keys[ki]];
+        if (Array.isArray(rescued) && rescued.length > 0) {
+          for (var ri = 0; ri < rescued.length; ri++) {
+            if (rescued[ri] && rescued[ri].conceptId) {
+              ensureConceptState(this.store, rescued[ri].conceptId).pendingNextSession = true;
+            }
+          }
+          this.store.savedRetries[keys[ki]] = [];
+        }
+      }
+    }
+  }
+
+  FeedSelector.prototype._randomSpecialGap = function () {
+    // C3: selten und unregelmäßig – alle 7 bis 13 Slides
+    return this.servedCount + 7 + Math.floor(this.rngFn() * 7);
+  };
+
+  FeedSelector.prototype._syncSavedRetries = function () {
+    if (!this.store) return;
+    if (!this.store.savedRetries || typeof this.store.savedRetries !== 'object') {
+      this.store.savedRetries = {};
+    }
+    this.store.savedRetries[this.deck.id] = this.sessionRetries.map(function (r) {
+      return { conceptId: r.conceptId, triggerSlideId: r.triggerSlideId, priority: r.priority || 0 };
+    });
+  };
+
+  /**
+   * Plant eine Wiederholung frühestens nach 3 anderen Slides.
+   * opts.priority > 0: sicher und falsch (B2) kommt zuerst. opts.followUp: Kontrolle nach der Vorab-Frage (B1).
+   */
+  FeedSelector.prototype.scheduleRetry = function (conceptId, triggerSlideId, opts) {
+    if (!conceptId) return;
+    var o = opts || {};
+    for (var i = 0; i < this.sessionRetries.length; i++) {
+      var ex = this.sessionRetries[i];
+      if (ex.conceptId === conceptId) {
+        if (triggerSlideId) ex.triggerSlideId = triggerSlideId;
+        ex.priority = Math.max(ex.priority || 0, o.priority || 0);
+        ex.followUp = Boolean(ex.followUp && o.followUp);
+        this._syncSavedRetries();
+        return;
+      }
+    }
+    var queuedAt = this.servedCount;
+    // e.g. queued after slide #1 -> slides #2, #3, #4 are other slides -> eligible at slide #5 (1 + 4)
+    this.sessionRetries.push({
+      conceptId: conceptId,
+      queuedAtStep: queuedAt,
+      eligibleAtStep: queuedAt + 4,
+      triggerSlideId: triggerSlideId || null,
+      priority: o.priority || 0,
+      followUp: Boolean(o.followUp)
+    });
+    this._syncSavedRetries();
+  };
+
+  /** Leitet aus einer Antwort die Wiederholungsplanung ab (B1, B2). */
+  FeedSelector.prototype.onAnswered = function (item, result, confidence) {
+    if (!item || !item.slide || item.special) return;
+    if (item.isPretest) {
+      this.scheduleRetry(item.conceptId, item.slide.id, { followUp: true });
+      return;
+    }
+    if (result === 'wrong' || result === 'unknown') {
+      this.scheduleRetry(item.conceptId, item.slide.id, { priority: (result === 'wrong' && confidence === 'sure') ? 2 : 0 });
+    }
+  };
+
+  /** C1: Neue Sitzung im laufenden Feed – offene Wiederholungen wandern in die neue Sitzung. */
+  FeedSelector.prototype.rollSession = function (newSessionId) {
+    for (var i = 0; i < this.sessionRetries.length; i++) {
+      var st = ensureConceptState(this.store, this.sessionRetries[i].conceptId);
+      st.pendingNextSession = true;
+      st.deferredSessionId = this.sessionId;
+    }
+    this.sessionRetries = [];
+    this._syncSavedRetries();
+    this.sessionId = newSessionId || null;
+    this.nonNewStreak = 0;
+  };
+
+  FeedSelector.prototype._slideAllowed = function (s, stage) {
+    return (s.minStage || 0) <= stage;
+  };
+
+  FeedSelector.prototype._pickVariantForConcept = function (concept, triggerSlideId, pickMode, conceptState, nowMs) {
+    var self = this;
+    var stage = conceptState ? conceptState.stage : 0;
+    // B6: Anwendungsfälle und Klausuraufgaben erst ab ihrer Mindeststufe
+    var slides = (concept.slides || []).filter(function (s) { return self._slideAllowed(s, stage); });
+    if (slides.length === 0) return null;
+    if (!this.store.slideSeenAt || typeof this.store.slideSeenAt !== 'object') {
+      this.store.slideSeenAt = {};
+    }
+
+    var candidates = slides;
+    var mode = pickMode || 'new';
+    var now = typeof nowMs === 'number' ? nowMs : this.nowFn();
+
+    // FIX 3 (A5): Avoid info-slide dead-ends on due/retry concepts
+    if (mode === 'due' || mode === 'retry' || stage >= 1) {
+      var interactive = slides.filter(function (s) { return s.type !== 'info'; });
+      if (interactive.length > 0) candidates = interactive;
+    }
+
+    // Stufe 2, bereit für Stufe 3 (>= 2 Tage): freier Abruf oder Klausuraufgabe bevorzugen
+    if (mode === 'due' && conceptState && conceptState.stage === 2 && (now - (conceptState.lastProgressAt || 0)) >= 2 * DAY_MS) {
+      var recalls = candidates.filter(function (s) { return SELF_RATED_TYPES[s.type]; });
+      if (recalls.length > 0) candidates = recalls;
+    }
+
+    return this._leastRecentlySeen(candidates, triggerSlideId);
+  };
+
+  FeedSelector.prototype._leastRecentlySeen = function (candidates, triggerSlideId) {
+    var seenMap = this.store.slideSeenAt || {};
+    var best = null;
+    var bestScore = Infinity;
+    for (var i = 0; i < candidates.length; i++) {
+      var s = candidates[i];
+      var seenAt = typeof seenMap[s.id] === 'number' ? seenMap[s.id] : 0;
+      // Tie-break: if unseen (0) on a retry, slightly prefer a slide !== triggerSlideId
+      var tiePenalty = (seenAt === 0 && triggerSlideId && s.id === triggerSlideId) ? 0.5 : 0;
+      var score = seenAt + tiePenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        best = s;
+      }
+    }
+    return best;
+  };
+
+  /**
+   * B1: Ein neues Konzept beginnt mit einer Schätzfrage oder These; die Erklärung ist die Auflösung.
+   * Liefert { slide, pretest, resolution }.
+   */
+  FeedSelector.prototype._pickNewSlide = function (concept, state, now) {
+    var self = this;
+    if (state.stage === 0 && !this.pretestedIds[concept.id]) {
+      var pre = (concept.slides || []).filter(function (s) { return PRETEST_TYPES[s.type] && self._slideAllowed(s, 0); });
+      if (pre.length > 0) {
+        var info = null;
+        for (var i = 0; i < concept.slides.length; i++) {
+          if (concept.slides[i].type === 'info') { info = concept.slides[i]; break; }
+        }
+        return { slide: this._leastRecentlySeen(pre, null), pretest: true, resolution: info };
+      }
+    }
+    var s = this._pickVariantForConcept(concept, null, 'new', state, now);
+    return s ? { slide: s, pretest: false, resolution: null } : null;
+  };
+
+  FeedSelector.prototype._buildServedPayload = function (concept, slide, isRetry, sourceCategory, extra) {
+    var now = this.nowFn();
+    var ex = extra || {};
+    if (!this.store.slideSeenAt || typeof this.store.slideSeenAt !== 'object') {
+      this.store.slideSeenAt = {};
+    }
+    if (!slide.synthetic) this.store.slideSeenAt[slide.id] = now;
+    if (ex.resolution) this.store.slideSeenAt[ex.resolution.id] = now;
+    this.servedCount += 1;
+    this.lastConceptId = concept.id;
+    this.lastServedType = slide.type;
+
+    // If concept has ONLY info slides, mark it done for this session and clear pendingNextSession so it doesn't loop
+    var hasInteractive = (concept.slides || []).some(function (s) { return s.type !== 'info'; });
+    if (!hasInteractive) {
+      this.infoOnlyDoneConceptIds[concept.id] = true;
+      ensureConceptState(this.store, concept.id).pendingNextSession = false;
+    }
+
+    var deck = this.conceptDeck[concept.id] || null;
+    var item = {
+      done: false,
+      slide: slide,
+      conceptId: concept.id,
+      conceptTitle: concept.title,
+      deckId: deck ? deck.id : null,
+      isRetry: Boolean(isRetry),
+      followUp: Boolean(ex.followUp),
+      isPretest: Boolean(ex.pretest),
+      resolutionInfo: ex.resolution || null,
+      special: ex.special || null,
+      sourceCategory: sourceCategory,
+      resolved: slide.type === 'info',
+      recallPhase: SELF_RATED_TYPES[slide.type] ? 'prompt' : null,
+      isCorrect: null,
+      guess: false
+    };
+
+    if (slide.type === 'tap_choice' && Array.isArray(slide.options)) {
+      var shuffled = shuffleChoiceOptions(slide.options, slide.correct_index, this.rngFn);
+      item.displayOptions = shuffled.displayOptions;
+      item.displayCorrectIndex = shuffled.displayCorrectIndex;
+    }
+
+    return item;
+  };
+
+  FeedSelector.prototype._isConceptInRetries = function (conceptId) {
+    for (var i = 0; i < this.sessionRetries.length; i++) {
+      if (this.sessionRetries[i].conceptId === conceptId) return true;
+    }
+    return false;
+  };
+
+  FeedSelector.prototype._findConceptById = function (conceptId) {
+    if (!this.deck || !Array.isArray(this.deck.concepts)) return null;
+    for (var i = 0; i < this.deck.concepts.length; i++) {
+      if (this.deck.concepts[i].id === conceptId) return this.deck.concepts[i];
+    }
+    return null;
+  };
+
+  /** B5: Ist das Tageskontingent neuer Konzepte für das Deck dieses Konzepts erschöpft? */
+  FeedSelector.prototype._newCapReached = function (conceptId, now, cache) {
+    if (this.freePractice) return false;
+    var deck = this.conceptDeck[conceptId];
+    if (!deck || !deck.examDate) return false;
+    if (cache[deck.id] === undefined) {
+      var plan = computeExamPlan(deck, this.store, now);
+      if (!plan || plan.past) {
+        cache[deck.id] = false;
+      } else {
+        var started = this.newStartedIds[deck.id] || {};
+        var pendingStarted = 0;
+        for (var cid in started) {
+          if (Object.prototype.hasOwnProperty.call(started, cid) && ensureConceptState(this.store, cid).stage === 0) pendingStarted++;
+        }
+        cache[deck.id] = (plan.introducedToday + pendingStarted) >= plan.newPerDay;
+      }
+    }
+    return cache[deck.id];
+  };
+
+  FeedSelector.prototype._isDueForSession = function (st, now) {
+    var pendingHere = st.pendingNextSession && !(this.sessionId && st.deferredSessionId && st.deferredSessionId === this.sessionId);
+    return pendingHere || (st.stage >= 1 && (st.dueAt === null || st.dueAt <= now));
+  };
+
+  /** Nächster fälliger Zeitpunkt im Feed (für die „Nichts fällig“-Slide). */
+  FeedSelector.prototype.nextDueAt = function () {
+    var min = null;
+    var cs = this.deck.concepts || [];
+    for (var i = 0; i < cs.length; i++) {
+      var st = ensureConceptState(this.store, cs[i].id);
+      if (st.stage >= 1 && st.dueAt !== null && (min === null || st.dueAt < min)) min = st.dueAt;
+    }
+    return min;
+  };
+
+  /** C3: Boss-Frage, Plot-Twist oder Querbezug aus bereits gelernten Konzepten. */
+  FeedSelector.prototype._makeSpecial = function (now) {
+    var self = this;
+    var seen = (this.deck.concepts || []).filter(function (c) {
+      return c.id !== self.lastConceptId && !self._isConceptInRetries(c.id) && ensureConceptState(self.store, c.id).stage >= 1;
+    });
+    if (seen.length === 0) return null;
+    function allowed(c) {
+      var stage = ensureConceptState(self.store, c.id).stage;
+      return (c.slides || []).filter(function (s) { return self._slideAllowed(s, stage); });
+    }
+    var options = [];
+    var bossPool = seen.filter(function (c) { return allowed(c).some(function (s) { return SELF_RATED_TYPES[s.type]; }); });
+    if (bossPool.length) options.push('boss');
+    var twistPool = seen.filter(function (c) { return allowed(c).some(function (s) { return s.type === 'swipe' && s.is_bullshit; }); });
+    if (twistPool.length) options.push('twist');
+    var allSeenTitles = {};
+    (this.deck.concepts || []).forEach(function (c) {
+      if (ensureConceptState(self.store, c.id).stage >= 1) allSeenTitles[c.title] = true;
+    });
+    var crossPool = seen.filter(function (c) { return (c.slides || []).some(function (s) { return s.type === 'info'; }); });
+    if (crossPool.length && Object.keys(allSeenTitles).length >= 2) options.push('cross');
+    if (options.length === 0) return null;
+
+    var kind = options[Math.floor(this.rngFn() * options.length)];
+    function pickConcept(pool) { return pool[Math.floor(self.rngFn() * pool.length)]; }
+
+    if (kind === 'boss') {
+      var bc = pickConcept(bossPool);
+      var bs = this._leastRecentlySeen(allowed(bc).filter(function (s) { return SELF_RATED_TYPES[s.type]; }), null);
+      return this._buildServedPayload(bc, bs, false, 'special', { special: 'boss' });
+    }
+    if (kind === 'twist') {
+      var tc = pickConcept(twistPool);
+      var ts = this._leastRecentlySeen(allowed(tc).filter(function (s) { return s.type === 'swipe' && s.is_bullshit; }), null);
+      return this._buildServedPayload(tc, ts, false, 'special', { special: 'twist' });
+    }
+    var cc = pickConcept(crossPool);
+    var info = (cc.slides || []).filter(function (s) { return s.type === 'info'; })[0];
+    var others = Object.keys(allSeenTitles).filter(function (t) { return t !== cc.title; });
+    var distractors = [];
+    while (others.length && distractors.length < 2) {
+      distractors.push(others.splice(Math.floor(this.rngFn() * others.length), 1)[0]);
+    }
+    var crossSlide = {
+      id: 'cross::' + cc.id + '::' + this.servedCount,
+      conceptId: cc.id,
+      type: 'tap_choice',
+      synthetic: true,
+      text: '„' + stripMarkup(info.text) + '“ – zu welchem Konzept gehört das?',
+      options: [cc.title].concat(distractors),
+      correct_index: 0,
+      fix: 'Das gehört zu „' + cc.title + '“.' + (info.subtext ? ' ' + info.subtext : ''),
+      sourceRef: info.sourceRef || cc.sourceRef || '',
+      comments: []
+    };
+    return this._buildServedPayload(cc, crossSlide, false, 'special', { special: 'cross' });
+  };
+
+  FeedSelector.prototype._pickFromPool = function (pool, mode, now, strict) {
+    for (var i = 0; i < pool.length; i++) {
+      var entry = pool[i];
+      var pick = mode === 'new'
+        ? this._pickNewSlide(entry.concept, entry.state, now)
+        : (function (self) {
+            var s = self._pickVariantForConcept(entry.concept, null, mode, entry.state, now);
+            return s ? { slide: s, pretest: false, resolution: null } : null;
+          })(this);
+      if (!pick || !pick.slide) continue;
+      // B1: nie zwei info-Slides direkt hintereinander
+      if (strict && this.lastServedType === 'info' && pick.slide.type === 'info') continue;
+      return { entry: entry, pick: pick };
+    }
+    return null;
+  };
+
+  FeedSelector.prototype._serve = function (found, category) {
+    var c = found.entry.concept;
+    if (found.pick.pretest) this.pretestedIds[c.id] = true;
+    if (category === 'new') {
+      var deck = this.conceptDeck[c.id];
+      if (deck) {
+        if (!this.newStartedIds[deck.id]) this.newStartedIds[deck.id] = {};
+        this.newStartedIds[deck.id][c.id] = true;
+      }
+    }
+    return this._buildServedPayload(c, found.pick.slide, false, category, {
+      pretest: found.pick.pretest,
+      resolution: found.pick.resolution
+    });
+  };
+
+  FeedSelector.prototype.next = function () {
+    if (!this.deck || !Array.isArray(this.deck.concepts) || this.deck.concepts.length === 0) {
+      return { done: true, deferredCount: 0, deferredConceptIds: [] };
+    }
+
+    var self = this;
+    var now = this.nowFn();
+    var nextSlideNum = this.servedCount + 1;
+    var concepts = this.deck.concepts;
+
+    // 1. PRIORITY 1: Eligible session retries (sure+wrong first, then oldest; never back-to-back)
+    var eligibleRetryIdx = -1;
+    for (var ri = 0; ri < this.sessionRetries.length; ri++) {
+      var r = this.sessionRetries[ri];
+      if (nextSlideNum >= r.eligibleAtStep && r.conceptId !== this.lastConceptId) {
+        if (eligibleRetryIdx === -1) { eligibleRetryIdx = ri; continue; }
+        var best = this.sessionRetries[eligibleRetryIdx];
+        if ((r.priority || 0) > (best.priority || 0) ||
+            ((r.priority || 0) === (best.priority || 0) && r.queuedAtStep < best.queuedAtStep)) {
+          eligibleRetryIdx = ri;
+        }
+      }
+    }
+
+    if (eligibleRetryIdx !== -1) {
+      var chosenRetry = this.sessionRetries.splice(eligibleRetryIdx, 1)[0];
+      this._syncSavedRetries();
+      var retryConcept = this._findConceptById(chosenRetry.conceptId);
+      if (retryConcept) {
+        var retryState = ensureConceptState(this.store, retryConcept.id);
+        var retrySlide = this._pickVariantForConcept(retryConcept, chosenRetry.triggerSlideId, 'retry', retryState, now);
+        if (retrySlide) {
+          this.nonNewStreak += 1;
+          return this._buildServedPayload(retryConcept, retrySlide, true, 'retry', { followUp: chosenRetry.followUp });
+        }
+      }
+    }
+
+    // 2. Build Due Pool & New Pool
+    var allDue = [];
+    var eligibleDue = [];
+    var eligibleNew = [];
+    var capCache = {};
+
+    for (var ci = 0; ci < concepts.length; ci++) {
+      var c = concepts[ci];
+      if (!c.slides || c.slides.length === 0) continue;
+      if (this._isConceptInRetries(c.id)) continue;
+
+      var st = ensureConceptState(this.store, c.id);
+      if (this._isDueForSession(st, now)) {
+        allDue.push({ concept: c, state: st });
+        if (c.id !== this.lastConceptId) {
+          eligibleDue.push({ concept: c, state: st });
+        }
+      } else if (st.stage === 0 && !st.pendingNextSession) {
+        if (!this.infoOnlyDoneConceptIds[c.id] && c.id !== this.lastConceptId && !this._newCapReached(c.id, now, capCache)) {
+          eligibleNew.push({ concept: c, state: st });
+        }
+      }
+    }
+
+    // Sort Due: sicher+falsch (B2) -> pendingNextSession -> lowest stage -> longest overdue -> oldest lastSeenAt
+    eligibleDue.sort(function (a, b) {
+      var swA = a.state.sureWrong ? 0 : 1;
+      var swB = b.state.sureWrong ? 0 : 1;
+      if (swA !== swB) return swA - swB;
+      var pendA = a.state.pendingNextSession ? 0 : 1;
+      var pendB = b.state.pendingNextSession ? 0 : 1;
+      if (pendA !== pendB) return pendA - pendB;
+      if (a.state.stage !== b.state.stage) return a.state.stage - b.state.stage;
+      var dueA = a.state.dueAt === null ? 0 : a.state.dueAt;
+      var dueB = b.state.dueAt === null ? 0 : b.state.dueAt;
+      if (dueA !== dueB) return dueA - dueB;
+      var seenA = a.state.lastSeenAt === null ? 0 : a.state.lastSeenAt;
+      var seenB = b.state.lastSeenAt === null ? 0 : b.state.lastSeenAt;
+      return seenA - seenB;
+    });
+
+    // C3: Sonder-Slide nur, wenn gerade nichts Fälliges ansteht (verdrängt nie Fälliges)
+    if (this.specials && nextSlideNum >= this.nextSpecialAt && eligibleDue.length === 0) {
+      var sp = this._makeSpecial(now);
+      this.nextSpecialAt = this._randomSpecialGap();
+      if (sp) return sp;
+    }
+
+    // 3. PRIORITY 2 & 3: Due vs New (New rate-limited to at most every 3rd slide when due exists)
+    function tryPools(strict) {
+      if (allDue.length > 0) {
+        if (eligibleNew.length > 0 && (self.nonNewStreak >= 2 || eligibleDue.length === 0)) {
+          var fNew = self._pickFromPool(eligibleNew, 'new', now, strict);
+          if (fNew) { self.nonNewStreak = 0; return self._serve(fNew, 'new'); }
+        }
+        if (eligibleDue.length > 0) {
+          var fDue = self._pickFromPool(eligibleDue, 'due', now, strict);
+          if (fDue) { self.nonNewStreak += 1; return self._serve(fDue, 'due'); }
+        }
+      } else if (eligibleNew.length > 0) {
+        var fFree = self._pickFromPool(eligibleNew, 'new', now, strict);
+        if (fFree) { self.nonNewStreak = 0; return self._serve(fFree, 'new'); }
+      }
+      return null;
+    }
+    var served = tryPools(true) || tryPools(false);
+    if (served) return served;
+
+    // Optional Free Practice fallback (only when user explicitly clicked "Freies Üben")
+    if (this.freePractice) {
+      var fpCandidates = concepts.filter(function (fc) {
+        return fc.id !== self.lastConceptId && !self.freePracticeServed[fc.id] && fc.slides && fc.slides.length > 0;
+      });
+      for (var fi = 0; fi < fpCandidates.length; fi++) {
+        var fpConcept = fpCandidates[fi];
+        var fpState = ensureConceptState(this.store, fpConcept.id);
+        var fpSlide = this._pickVariantForConcept(fpConcept, null, 'practice', fpState, now);
+        if (!fpSlide || (this.lastServedType === 'info' && fpSlide.type === 'info' && fi < fpCandidates.length - 1)) continue;
+        this.freePracticeServed[fpConcept.id] = true;
+        this.nonNewStreak += 1;
+        return this._buildServedPayload(fpConcept, fpSlide, false, 'practice');
+      }
+    }
+
+    // 4. INSUFFICIENT SPACING -> DEFER REMAINING RETRIES TO NEXT SESSION (without corrupting dueAt!)
+    var deferredIds = [];
+    if (this.sessionRetries.length > 0) {
+      for (var di = 0; di < this.sessionRetries.length; di++) {
+        var rem = this.sessionRetries[di];
+        var remState = ensureConceptState(this.store, rem.conceptId);
+        remState.pendingNextSession = true;
+        remState.deferredSessionId = this.sessionId;
+        deferredIds.push(rem.conceptId);
+      }
+      this.sessionRetries = [];
+      this._syncSavedRetries();
+    }
+
+    return {
+      done: true,
+      deferredCount: deferredIds.length,
+      deferredConceptIds: deferredIds
+    };
+  };
+
+  // =========================================================================
+  // 6. MILESTONE A3: IMPORT VALIDATOR (+ B4 PHRASEN-FEHLERSCAN)
+  // =========================================================================
+  /** B4: Fehlerstelle einer tap_error-Slide; wrong_word bleibt als Alias für alte Decks gültig. */
+  function getWrongPhrase(slide) {
+    if (!slide) return '';
+    if (typeof slide.wrong_phrase === 'string' && slide.wrong_phrase.trim()) return slide.wrong_phrase.trim();
+    if (typeof slide.wrong_word === 'string' && slide.wrong_word.trim()) return slide.wrong_word.trim();
+    return '';
+  }
+
+  function tokenizeSentence(text) {
+    var parts = String(text == null ? '' : text).split(/(\s+)/);
+    var words = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i] || /^\s+$/.test(parts[i])) continue;
+      var norm = normalizeWord(parts[i]);
+      if (norm) words.push({ partIdx: i, norm: norm });
+    }
+    return { parts: parts, words: words };
+  }
+
+  function phraseMatchStarts(words, phraseWords) {
+    var starts = [];
+    for (var i = 0; i + phraseWords.length <= words.length; i++) {
+      var ok = true;
+      for (var j = 0; j < phraseWords.length; j++) {
+        if (words[i + j].norm !== phraseWords[j]) { ok = false; break; }
+      }
+      if (ok) starts.push(i);
+    }
+    return starts;
+  }
+
+  function countPhraseOccurrences(text, phrase) {
+    var pw = String(phrase || '').split(/\s+/).map(normalizeWord).filter(Boolean);
+    if (pw.length === 0) return 0;
+    return phraseMatchStarts(tokenizeSentence(text).words, pw).length;
+  }
+
+  /**
+   * B4: Liefert die Wortteile des Satzes und die Indizes, die zum markierten Vorkommen
+   * der Fehlerphrase gehören. Jedes Wort der Phrase zählt als Treffer, gleiche Wörter
+   * an anderer Stelle nicht.
+   */
+  function findPhraseTargets(text, phrase, occurrence) {
+    var tk = tokenizeSentence(text);
+    var pw = String(phrase || '').split(/\s+/).map(normalizeWord).filter(Boolean);
+    var targets = {};
+    if (pw.length > 0) {
+      var occ = (typeof occurrence === 'number' && occurrence >= 1) ? Math.floor(occurrence) : 1;
+      var starts = phraseMatchStarts(tk.words, pw);
+      var start = starts[occ - 1];
+      if (start !== undefined) {
+        for (var j = 0; j < pw.length; j++) targets[tk.words[start + j].partIdx] = true;
+      }
+    }
+    return { parts: tk.parts, targets: targets };
+  }
+
+  var ImportValidator = {
+    validateFullImport: function (rawText) {
+      var base = this.validateSlideImport(rawText);
+      var data = null;
+      try { data = JSON.parse(stripCodeFences(rawText)); } catch (err) { return base; }
+      if (!data || !Array.isArray(data.conceptList) || data.conceptList.length === 0) {
+        return { ok: false, errors: ['Feld "conceptList" fehlt: Ohne Konzeptliste kann die Vollständigkeit nicht geprüft werden.'].concat(base.errors), parsed: null };
+      }
+      var list = this.validateConceptList(JSON.stringify(data.conceptList));
+      if (!list.ok) return { ok: false, errors: list.errors.concat(base.errors), parsed: null };
+      var full = this.validateSlideImport(rawText, { expectedConcepts: list.concepts });
+      full.conceptList = list.concepts;
+      full.remaining = [].concat(data.remaining || []).join(', ').trim();
+      return full;
+    },
+
+    validateConceptList: function (rawText) {
+      var cleaned = stripCodeFences(rawText);
+      if (!cleaned) return { ok: false, errors: ['Bitte füge zuerst eine JSON-Konzeptliste ein.'], concepts: [] };
+      var parsed;
+      try { parsed = JSON.parse(cleaned); } catch (err) {
+        return { ok: false, errors: ['Ungültiges JSON: ' + err.message], concepts: [] };
+      }
+      var arr = Array.isArray(parsed)
+        ? parsed
+        : (parsed && typeof parsed === 'object' && Array.isArray(parsed.concepts) ? parsed.concepts : null);
+      if (!arr || arr.length === 0) {
+        return { ok: false, errors: ['Erwartet wird ein nicht-leeres JSON-Array (oder Objekt mit "concepts").'], concepts: [] };
+      }
+      var errors = [], seen = {}, concepts = [];
+      for (var i = 0; i < arr.length; i++) {
+        var c = arr[i], lbl = 'Konzept #' + (i + 1);
+        if (!c || typeof c !== 'object') { errors.push(lbl + ': Kein gültiges Objekt.'); continue; }
+        var id = typeof c.id === 'string' ? c.id.trim() : '';
+        var title = typeof c.title === 'string' ? c.title.trim() : '';
+        var sourceRef = typeof c.sourceRef === 'string' ? c.sourceRef.trim() : '';
+        if (!id) errors.push(lbl + ': Fehlende "id".');
+        else if (seen[id]) errors.push(lbl + ': Doppelte Konzept-ID "' + id + '".');
+        else seen[id] = true;
+        if (!title) errors.push(lbl + ': Fehlender "title".');
+        if (!sourceRef) errors.push(lbl + ': Fehlende Skriptstelle ("sourceRef").');
+        concepts.push({ id: id, title: title, sourceRef: sourceRef });
+      }
+      return { ok: errors.length === 0, errors: errors, concepts: errors.length === 0 ? concepts : [] };
+    },
+
+    validateSlideImport: function (rawText, options) {
+      var opts = options || {};
+      var expected = Array.isArray(opts.expectedConcepts) && opts.expectedConcepts.length > 0 ? opts.expectedConcepts : null;
+      var cleaned = stripCodeFences(rawText);
+      if (!cleaned) return { ok: false, errors: ['Bitte füge zuerst das Slide-JSON ein.'], parsed: null };
+
+      var parsed;
+      try { parsed = JSON.parse(cleaned); } catch (err) {
+        return { ok: false, errors: ['Ungültiges JSON: ' + err.message], parsed: null };
+      }
+
+      if (Array.isArray(parsed)) {
+        return {
+          ok: false,
+          errors: ['Flaches Slide-Array nicht zulässig: Schritt 2 erfordert ein Objekt mit "concepts": [...] und allen Pflichtvarianten je Konzept.'],
+          parsed: null
+        };
+      }
+
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.concepts) || parsed.concepts.length === 0) {
+        return {
+          ok: false,
+          errors: ['Ungültige Struktur: JSON muss ein Objekt mit einem nicht-leeren "concepts"-Array sein.'],
+          parsed: null
+        };
+      }
+
+      var errors = [], seenConcepts = {}, seenSlides = {};
+
+      for (var ci = 0; ci < parsed.concepts.length; ci++) {
+        var c = parsed.concepts[ci], cLabel = 'Konzept #' + (ci + 1);
+        if (!c || typeof c !== 'object') { errors.push(cLabel + ': Ungültiger Eintrag.'); continue; }
+
+        var cid = typeof c.id === 'string' ? c.id.trim() : '';
+        var cTitle = typeof c.title === 'string' ? c.title.trim() : '';
+        if (!cid) errors.push(cLabel + ': Fehlende Konzept-ID ("id").');
+        else if (seenConcepts[cid]) errors.push('Doppelte Konzept-ID "' + cid + '" im Import.');
+        else seenConcepts[cid] = true;
+
+        if (!cTitle) errors.push(cLabel + ': Fehlender Konzept-Titel ("title").');
+        if (!Array.isArray(c.slides) || c.slides.length < 3) {
+          errors.push('Konzept "' + (cid || cLabel) + '": Mindestens 3 Varianten (Slides) erforderlich.');
+          if (!Array.isArray(c.slides)) continue;
+        }
+
+        var hasInfo = false, hasRecognition = false, hasRecall = false;
+        for (var si = 0; si < c.slides.length; si++) {
+          var s = c.slides[si], sLabel = 'Slide #' + (si + 1) + ' in "' + (cid || cLabel) + '"';
+          if (!s || typeof s !== 'object') { errors.push(sLabel + ': Ungültiger Eintrag.'); continue; }
+
+          var sid = typeof s.id === 'string' ? s.id.trim() : '';
+          if (!sid) errors.push(sLabel + ': Fehlende Slide-ID ("id").');
+          else if (seenSlides[sid]) errors.push('Doppelte Slide-ID "' + sid + '" im Import.');
+          else seenSlides[sid] = true;
+
+          var type = typeof s.type === 'string' ? s.type.trim() : '';
+          if (!ALLOWED_TYPES[type]) { errors.push('Slide "' + (sid || sLabel) + '": Unbekannter Typ "' + type + '".'); continue; }
+
+          if (type === 'info') {
+            hasInfo = true;
+            if (!(typeof s.text === 'string' && s.text.trim()) && !(typeof s.headline === 'string' && s.headline.trim())) {
+              errors.push('Slide "' + (sid || sLabel) + '" (info): Feld "text" fehlt.');
+            }
+          } else if (type === 'swipe') {
+            hasRecognition = true;
+            if (typeof s.text !== 'string' || !s.text.trim()) errors.push('Slide "' + (sid || sLabel) + '" (swipe): Feld "text" fehlt.');
+            if (typeof s.is_bullshit !== 'boolean') errors.push('Slide "' + (sid || sLabel) + '" (swipe): "is_bullshit" muss boolean sein.');
+          } else if (type === 'tap_choice') {
+            hasRecognition = true;
+            if (typeof s.text !== 'string' || !s.text.trim()) errors.push('Slide "' + (sid || sLabel) + '" (tap_choice): Feld "text" fehlt.');
+            var optsArr = Array.isArray(s.options) ? s.options : [];
+            var validOpts = optsArr.filter(function (o) { return typeof o === 'string' && o.trim().length > 0; });
+            if (validOpts.length < 2 || validOpts.length !== optsArr.length) {
+              errors.push('Slide "' + (sid || sLabel) + '" (tap_choice): Mind. 2 nicht-leere Optionen nötig.');
+            } else {
+              var idx = s.correct_index;
+              if (typeof idx !== 'number' || Math.floor(idx) !== idx || idx < 0 || idx >= optsArr.length) {
+                errors.push('Slide "' + (sid || sLabel) + '" (tap_choice): Ungültiger correct_index (' + String(idx) + ').');
+              }
+            }
+          } else if (type === 'tap_error') {
+            hasRecognition = true;
+            var tStr = typeof s.text === 'string' ? s.text.trim() : '';
+            var wStr = getWrongPhrase(s);
+            if (!tStr) errors.push('Slide "' + (sid || sLabel) + '" (tap_error): Feld "text" fehlt.');
+            if (!wStr) errors.push('Slide "' + (sid || sLabel) + '" (tap_error): Feld "wrong_phrase" fehlt.');
+            if (s.wrong_occurrence !== undefined && !(typeof s.wrong_occurrence === 'number' && Math.floor(s.wrong_occurrence) === s.wrong_occurrence && s.wrong_occurrence >= 1)) {
+              errors.push('Slide "' + (sid || sLabel) + '" (tap_error): "wrong_occurrence" muss eine ganze Zahl ab 1 sein.');
+            } else if (tStr && wStr) {
+              var occCount = countPhraseOccurrences(tStr, wStr);
+              var wantOcc = s.wrong_occurrence || 1;
+              if (occCount === 0) {
+                errors.push('Slide "' + (sid || sLabel) + '" (tap_error): Fehlerstelle "' + wStr + '" kommt im Text nicht vor.');
+              } else if (wantOcc > occCount) {
+                errors.push('Slide "' + (sid || sLabel) + '" (tap_error): "wrong_occurrence" ' + wantOcc + ', aber "' + wStr + '" kommt nur ' + occCount + 'x vor.');
+              }
+            }
+          } else if (type === 'exam_task') {
+            // B6: klausurnahe Aufgabe – zählt nicht als Pflichtvariante, wird aber geprüft
+            var taskStr = typeof s.task === 'string' ? s.task.trim() : (typeof s.prompt === 'string' ? s.prompt.trim() : '');
+            if (!taskStr) errors.push('Slide "' + (sid || sLabel) + '" (exam_task): Feld "task" fehlt.');
+            if (typeof s.solution !== 'string' || !s.solution.trim()) errors.push('Slide "' + (sid || sLabel) + '" (exam_task): Feld "solution" (Musterlösung) fehlt.');
+            if (s.rubric !== undefined && !Array.isArray(s.rubric)) errors.push('Slide "' + (sid || sLabel) + '" (exam_task): "rubric" muss eine Liste sein.');
+          } else if (type === 'recall') {
+            hasRecall = true;
+            if (typeof s.prompt !== 'string' || !s.prompt.trim()) errors.push('Slide "' + (sid || sLabel) + '" (recall): Feld "prompt" fehlt.');
+            if (typeof s.answer !== 'string' || !s.answer.trim()) errors.push('Slide "' + (sid || sLabel) + '" (recall): Feld "answer" fehlt.');
+            var kps = Array.isArray(s.keypoints) ? s.keypoints.filter(function (k) { return typeof k === 'string' && k.trim(); }) : [];
+            if (kps.length < 1) errors.push('Slide "' + (sid || sLabel) + '" (recall): Mind. 1 Keypoint nötig.');
+          }
+        }
+
+        if (!hasInfo) {
+          errors.push('Konzept "' + (cid || cLabel) + '": Mindestens 1 Erklärungs-Slide (type: "info") erforderlich.');
+        }
+        if (!hasRecognition) {
+          errors.push('Konzept "' + (cid || cLabel) + '": Mindestens 1 Wiedererkennen-Slide ("swipe", "tap_error" oder "tap_choice") erforderlich.');
+        }
+        if (!hasRecall) {
+          errors.push('Konzept "' + (cid || cLabel) + '": Mindestens 1 freie Abruf-Slide (type: "recall") erforderlich.');
+        }
+      }
+
+      if (expected) {
+        for (var ei = 0; ei < expected.length; ei++) {
+          var ec = expected[ei];
+          if (!seenConcepts[ec.id]) {
+            errors.push('Fehlendes Konzept aus der Konzeptliste: "' + ec.id + '" (' + ec.title + ') nicht abgedeckt.');
+          }
+        }
+      }
+
+      return { ok: errors.length === 0, errors: errors, parsed: errors.length === 0 ? parsed : null };
+    }
+  };
+
+  // =========================================================================
+  // 7. STORE PERSISTENCE, IMPORT, APPEND & LEGACY MIGRATION
+  // =========================================================================
+  function normalizeComments(raw) {
+    if (!Array.isArray(raw)) return [];
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      var c = raw[i];
+      if (!c || typeof c !== 'object') continue;
+      var txt = typeof c.text === 'string' ? c.text.trim() : '';
+      if (!txt) continue;
+      var auth = typeof c.author === 'string' && c.author.trim() ? c.author.trim() : '@hinweis';
+      out.push({ author: auth, text: txt });
+    }
+    return out;
+  }
+
+  function buildSlide(raw, deckId, conceptId, fallbackSourceId) {
+    var type = String(raw.type || '').trim();
+    var s = {
+      id: deckId + '::s::' + generateUUID(),
+      sourceId: (typeof raw.id === 'string' && raw.id.trim()) ? raw.id.trim() : fallbackSourceId,
+      conceptId: conceptId,
+      type: type,
+      sourceRef: typeof raw.sourceRef === 'string' ? raw.sourceRef.trim() : '',
+      comments: normalizeComments(raw.comments)
+    };
+    if (type === 'info') {
+      s.text = typeof raw.text === 'string' && raw.text.trim() ? raw.text.trim() : String(raw.headline || '').trim();
+      s.subtext = typeof raw.subtext === 'string' ? raw.subtext.trim() : (raw.headline && raw.text ? raw.text.trim() : '');
+      if (raw.headline && raw.text && !raw.subtext) {
+        s.text = raw.headline.trim();
+        s.subtext = raw.text.trim();
+      }
+    } else if (type === 'swipe') {
+      s.text = String(raw.text || '').trim();
+      s.is_bullshit = Boolean(raw.is_bullshit);
+      s.fix = typeof raw.fix === 'string' ? raw.fix.trim() : '';
+    } else if (type === 'tap_error') {
+      s.text = String(raw.text || '').trim();
+      s.wrong_phrase = getWrongPhrase(raw);
+      s.wrong_occurrence = (typeof raw.wrong_occurrence === 'number' && raw.wrong_occurrence >= 1) ? Math.floor(raw.wrong_occurrence) : 1;
+      s.fix = typeof raw.fix === 'string' ? raw.fix.trim() : '';
+    } else if (type === 'exam_task') {
+      s.task = String(raw.task || raw.prompt || '').trim();
+      s.solution = String(raw.solution || '').trim();
+      s.rubric = (Array.isArray(raw.rubric) ? raw.rubric : []).map(function (k) { return String(k).trim(); }).filter(Boolean);
+      s.format = typeof raw.format === 'string' ? raw.format.trim() : '';
+      s.minStage = 2;
+    } else if (type === 'tap_choice') {
+      s.text = String(raw.text || '').trim();
+      s.options = (raw.options || []).map(function (o) { return String(o).trim(); });
+      s.correct_index = Number(raw.correct_index);
+      s.fix = typeof raw.fix === 'string' ? raw.fix.trim() : '';
+    } else if (type === 'recall') {
+      s.prompt = String(raw.prompt || '').trim();
+      s.answer = String(raw.answer || '').trim();
+      s.keypoints = (raw.keypoints || []).map(function (k) { return String(k).trim(); }).filter(Boolean);
+    }
+    // B6: Anwendungsfälle erscheinen erst ab Stufe 2
+    if (raw.apply === true && type !== 'info') s.minStage = 2;
+    return s;
+  }
+
+  function importDeckIntoStore(targetStore, parsedDeck, options) {
+    var opts = options || {};
+    var existingDeck = null;
+    if (opts.appendToDeckId) {
+      for (var i = 0; i < targetStore.decks.length; i++) {
+        if (targetStore.decks[i].id === opts.appendToDeckId) {
+          existingDeck = targetStore.decks[i];
+          break;
+        }
+      }
+    }
+    var deckId = existingDeck ? existingDeck.id : generateUUID();
+    var addedConcepts = [];
+
+    var rawConcepts = parsedDeck.concepts || [];
+    for (var ci = 0; ci < rawConcepts.length; ci++) {
+      var rc = rawConcepts[ci];
+      var cid = deckId + '::c::' + generateUUID();
+      var cRef = typeof rc.sourceRef === 'string' ? rc.sourceRef.trim() : '';
+      var slides = [];
+      var rawSlides = rc.slides || [];
+      for (var si = 0; si < rawSlides.length; si++) {
+        var sl = buildSlide(rawSlides[si], deckId, cid, 's' + (si + 1));
+        if (!sl.sourceRef && cRef) sl.sourceRef = cRef;
+        slides.push(sl);
+      }
+      addedConcepts.push({
+        id: cid,
+        sourceId: (typeof rc.id === 'string' && rc.id.trim()) ? rc.id.trim() : ('c' + (ci + 1)),
+        title: (typeof rc.title === 'string' && rc.title.trim()) ? rc.title.trim() : ('Konzept ' + (ci + 1)),
+        sourceRef: cRef,
+        slides: slides
+      });
+      ensureConceptState(targetStore, cid);
+    }
+
+    if (existingDeck) {
+      existingDeck.concepts = existingDeck.concepts.concat(addedConcepts);
+      if (opts.activate !== false) {
+        targetStore.activeDeckId = existingDeck.id;
+        existingDeck.inFeed = true;
+      }
+      return { deck: existingDeck, addedConcepts: addedConcepts, appended: true };
+    }
+
+    var deckTitle = (typeof opts.titleOverride === 'string' && opts.titleOverride.trim())
+      ? opts.titleOverride.trim()
+      : ((typeof parsedDeck.title === 'string' && parsedDeck.title.trim()) ? parsedDeck.title.trim() : 'Neues Deck');
+
+    var newDeck = {
+      id: deckId,
+      title: deckTitle,
+      examDate: null,
+      inFeed: opts.activate !== false,
+      createdAt: Date.now(),
+      concepts: addedConcepts
+    };
+    targetStore.decks.push(newDeck);
+    if (opts.activate !== false || !targetStore.activeDeckId) {
+      targetStore.activeDeckId = newDeck.id;
+    }
+    return { deck: newDeck, addedConcepts: addedConcepts, appended: false };
+  }
+
+  function deleteDeckFromStore(targetStore, deckId) {
+    var idx = -1;
+    for (var i = 0; i < targetStore.decks.length; i++) {
+      if (targetStore.decks[i].id === deckId) { idx = i; break; }
+    }
+    if (idx === -1) return false;
+    var deck = targetStore.decks[idx];
+    var removedConcepts = {};
+    for (var ci = 0; ci < (deck.concepts || []).length; ci++) {
+      var c = deck.concepts[ci];
+      removedConcepts[c.id] = true;
+      delete targetStore.conceptStates[c.id];
+      for (var si = 0; si < (c.slides || []).length; si++) {
+        delete targetStore.userComments[c.slides[si].id];
+        if (targetStore.slideSeenAt) delete targetStore.slideSeenAt[c.slides[si].id];
+      }
+    }
+    targetStore.attempts = (targetStore.attempts || []).filter(function (a) {
+      return !removedConcepts[a.conceptId];
+    });
+    if (targetStore.savedRetries) delete targetStore.savedRetries[deckId];
+    targetStore.decks.splice(idx, 1);
+    if (targetStore.activeDeckId === deckId) {
+      targetStore.activeDeckId = targetStore.decks.length > 0 ? targetStore.decks[0].id : null;
+    }
+    return true;
+  }
+
+  function saveStore(targetStore, key) {
+    return SafeStorage.setItem(key || STORE_KEY, JSON.stringify(targetStore));
+  }
+
+  function loadStore(key) {
+    try {
+      var raw = SafeStorage.getItem(key || STORE_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.decks)) return null;
+
+      var clean = createEmptyStore();
+      for (var di = 0; di < parsed.decks.length; di++) {
+        var d = parsed.decks[di];
+        if (!d || typeof d !== 'object' || !Array.isArray(d.concepts)) continue;
+        var deckId = (typeof d.id === 'string' && d.id) ? d.id : generateUUID();
+        var cleanConcepts = [];
+        for (var ci = 0; ci < d.concepts.length; ci++) {
+          var c = d.concepts[ci];
+          if (!c || typeof c !== 'object' || !Array.isArray(c.slides)) continue;
+          var cid = (typeof c.id === 'string' && c.id) ? c.id : (deckId + '::c::' + generateUUID());
+          var cleanSlides = [];
+          for (var si = 0; si < c.slides.length; si++) {
+            var s = c.slides[si];
+            if (!s || typeof s !== 'object' || !ALLOWED_TYPES[s.type]) continue;
+            var sl = Object.assign({}, s);
+            if (!sl.id) sl.id = deckId + '::s::' + generateUUID();
+            sl.conceptId = cid;
+            if (!Array.isArray(sl.comments)) sl.comments = [];
+            // B4: alte Decks mit wrong_word weiter nutzbar
+            if (sl.type === 'tap_error' && !sl.wrong_phrase) sl.wrong_phrase = getWrongPhrase(sl);
+            if (sl.type === 'exam_task' && !sl.minStage) sl.minStage = 2;
+            cleanSlides.push(sl);
+          }
+          if (cleanSlides.length > 0) {
+            cleanConcepts.push({
+              id: cid,
+              sourceId: c.sourceId || '',
+              title: (typeof c.title === 'string' && c.title) ? c.title : 'Konzept',
+              sourceRef: typeof c.sourceRef === 'string' ? c.sourceRef : '',
+              slides: cleanSlides
+            });
+          }
+        }
+        if (cleanConcepts.length > 0) {
+          clean.decks.push({
+            id: deckId,
+            title: (typeof d.title === 'string' && d.title) ? d.title : 'Deck',
+            examDate: (typeof d.examDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.examDate)) ? d.examDate : null,
+            // C1: ältere Stände kannten nur ein aktives Deck – nur dieses startet im Feed
+            inFeed: typeof d.inFeed === 'boolean' ? d.inFeed : (d.id === parsed.activeDeckId),
+            createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+            concepts: cleanConcepts
+          });
+        }
+      }
+      if (clean.decks.length === 0) return null;
+
+      var rawStates = (parsed.conceptStates && typeof parsed.conceptStates === 'object') ? parsed.conceptStates : {};
+      Object.keys(rawStates).forEach(function (cid) {
+        clean.conceptStates[cid] = normalizeConceptState(cid, rawStates[cid]);
+      });
+      clean.decks.forEach(function (d) {
+        d.concepts.forEach(function (c) { ensureConceptState(clean, c.id); });
+      });
+
+      if (parsed.slideSeenAt && typeof parsed.slideSeenAt === 'object') {
+        clean.slideSeenAt = parsed.slideSeenAt;
+      }
+      if (parsed.userComments && typeof parsed.userComments === 'object') {
+        clean.userComments = parsed.userComments;
+      }
+      if (Array.isArray(parsed.attempts)) {
+        clean.attempts = parsed.attempts;
+      }
+      if (parsed.savedRetries && typeof parsed.savedRetries === 'object') {
+        clean.savedRetries = parsed.savedRetries;
+      }
+
+      if (parsed.legacyV3Imported) clean.legacyV3Imported = true;
+      var foundActive = clean.decks.some(function (d) { return d.id === parsed.activeDeckId; });
+      clean.activeDeckId = foundActive ? parsed.activeDeckId : clean.decks[0].id;
+      if (!clean.decks.some(function (d) { return d.inFeed; })) {
+        clean.decks.forEach(function (d) { if (d.id === clean.activeDeckId) d.inFeed = true; });
+      }
+      return clean;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function toIdSet(raw) {
+    var set = {};
+    if (Array.isArray(raw)) {
+      for (var i = 0; i < raw.length; i++) {
+        if (typeof raw[i] === 'string' && raw[i]) set[raw[i]] = true;
+      }
+    } else if (raw && typeof raw === 'object') {
+      Object.keys(raw).forEach(function (k) { if (raw[k]) set[k] = true; });
+    }
+    return set;
+  }
+
+  /**
+   * FIX 1 (A1): Real Legacy Storage Migration (v1 combined or separate keys -> brainfeed_store_v2).
+   */
+  function migrateLegacyStorage(storageRef) {
+    var stg = storageRef || SafeStorage;
+    try {
+      var rawDeck = null, rawHuh = null, rawSaved = null, rawComments = null;
+
+      // a) Check combined v1 keys
+      var combinedKeys = ['brainfeed_store_v1', 'brainfeed_state_v1', 'brainfeed_v1'];
+      for (var ci = 0; ci < combinedKeys.length; ci++) {
+        var rawComb = stg.getItem(combinedKeys[ci]);
+        if (!rawComb) continue;
+        try {
+          var parsedComb = JSON.parse(rawComb);
+          if (parsedComb && typeof parsedComb === 'object') {
+            rawDeck = parsedComb.deck || parsedComb.slides || (Array.isArray(parsedComb.concepts) ? parsedComb : null);
+            rawHuh = parsedComb.huh || null;
+            rawSaved = parsedComb.saved || null;
+            rawComments = parsedComb.userComments || parsedComb.comments || null;
+            if (rawDeck) break;
+          }
+        } catch (e) {}
+      }
+
+      // b) Check separate legacy keys if no combined payload found
+      if (!rawDeck) {
+        var deckStr = stg.getItem('brainfeed_deck') || stg.getItem('brainfeed_slides');
+        if (deckStr) {
+          try { rawDeck = JSON.parse(deckStr); } catch (e) { rawDeck = null; }
+        }
+        var huhStr = stg.getItem('brainfeed_huh');
+        if (huhStr) { try { rawHuh = JSON.parse(huhStr); } catch (e) {} }
+        var savedStr = stg.getItem('brainfeed_saved');
+        if (savedStr) { try { rawSaved = JSON.parse(savedStr); } catch (e) {} }
+        var commStr = stg.getItem('brainfeed_comments') || stg.getItem('brainfeed_user_comments');
+        if (commStr) { try { rawComments = JSON.parse(commStr); } catch (e) {} }
+      }
+
+      if (!rawDeck) return { migrated: false, store: null };
+
+      var parsedDeck = { title: 'Migriertes Deck', concepts: [] };
+      if (Array.isArray(rawDeck)) {
+        var validSlides = rawDeck.filter(function (s) { return s && typeof s === 'object' && ALLOWED_TYPES[s.type]; });
+        if (validSlides.length === 0) return { migrated: false, store: null };
+        var grouped = {}, groupOrder = [];
+        for (var si = 0; si < validSlides.length; si++) {
+          var sl = validSlides[si];
+          var gk = (typeof sl.conceptId === 'string' && sl.conceptId.trim()) ? sl.conceptId.trim() : ('legacy_c_' + (si + 1));
+          if (!grouped[gk]) {
+            grouped[gk] = {
+              id: gk,
+              title: sl.conceptTitle || sl.title || ('Konzept ' + (groupOrder.length + 1)),
+              sourceRef: sl.sourceRef || '',
+              slides: []
+            };
+            groupOrder.push(gk);
+          }
+          grouped[gk].slides.push(sl);
+        }
+        parsedDeck.concepts = groupOrder.map(function (k) { return grouped[k]; });
+      } else if (typeof rawDeck === 'object') {
+        if (typeof rawDeck.title === 'string' && rawDeck.title.trim()) parsedDeck.title = rawDeck.title.trim();
+        if (Array.isArray(rawDeck.concepts) && rawDeck.concepts.length > 0) {
+          parsedDeck.concepts = rawDeck.concepts;
+        } else if (Array.isArray(rawDeck.slides) && rawDeck.slides.length > 0) {
+          var validObjSlides = rawDeck.slides.filter(function (s) { return s && typeof s === 'object' && ALLOWED_TYPES[s.type]; });
+          if (validObjSlides.length === 0) return { migrated: false, store: null };
+          parsedDeck.concepts = validObjSlides.map(function (sl, idx) {
+            return { id: 'legacy_c_' + (idx + 1), title: 'Konzept ' + (idx + 1), sourceRef: sl.sourceRef || '', slides: [sl] };
+          });
+        }
+      }
+
+      if (parsedDeck.concepts.length === 0) return { migrated: false, store: null };
+
+      var migratedStore = createEmptyStore();
+      var imp = importDeckIntoStore(migratedStore, parsedDeck, { activate: true });
+
+      var huhSet = toIdSet(rawHuh);
+      var savedSet = toIdSet(rawSaved);
+      var commMap = (rawComments && typeof rawComments === 'object' && !Array.isArray(rawComments)) ? rawComments : {};
+
+      for (var cIdx = 0; cIdx < imp.deck.concepts.length; cIdx++) {
+        var concept = imp.deck.concepts[cIdx];
+        var st = ensureConceptState(migratedStore, concept.id);
+        for (var sIdx = 0; sIdx < concept.slides.length; sIdx++) {
+          var newSlide = concept.slides[sIdx];
+          var oldId = newSlide.sourceId;
+          if (!oldId) continue;
+          if (huhSet[oldId]) st.huh = true;
+          if (savedSet[oldId]) st.saved = true;
+          if (Array.isArray(commMap[oldId]) && commMap[oldId].length > 0) {
+            var normNotes = [];
+            for (var nIdx = 0; nIdx < commMap[oldId].length; nIdx++) {
+              var rawNote = commMap[oldId][nIdx];
+              var noteText = typeof rawNote === 'string' ? rawNote.trim() : (rawNote && typeof rawNote.text === 'string' ? rawNote.text.trim() : '');
+              if (!noteText) continue;
+              normNotes.push({
+                id: generateUUID(),
+                author: (rawNote && typeof rawNote.author === 'string' && rawNote.author.trim()) ? rawNote.author.trim() : '@du',
+                text: noteText,
+                createdAt: (rawNote && typeof rawNote.createdAt === 'number') ? rawNote.createdAt : Date.now()
+              });
+            }
+            if (normNotes.length > 0) migratedStore.userComments[newSlide.id] = normNotes;
+          }
+        }
+      }
+
+      stg.setItem(STORE_KEY, JSON.stringify(migratedStore));
+      return { migrated: true, store: migratedStore };
+    } catch (err) {
+      return { migrated: false, store: null };
+    }
+  }
+
+  var store = createEmptyStore();
+  var currentSessionId = 'sess_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  var migratedOnBoot = false;
+
+  var LEGACY_V3_KEY = 'brainfeed_v3_state';
+
+  /** Adds the original app's deck as an extra deck. Runs once; the old entry stays untouched. */
+  function importLegacyV3(targetStore, storageRef, activate) {
+    if (targetStore.legacyV3Imported) return null;
+    try {
+      var old = JSON.parse((storageRef || SafeStorage).getItem(LEGACY_V3_KEY));
+      if (!old || !Array.isArray(old.deck)) return null;
+      var slides = old.deck.filter(function (s) { return s && typeof s === 'object' && ALLOWED_TYPES[s.type]; });
+      if (slides.length === 0) return null;
+      var imp = importDeckIntoStore(targetStore, {
+        title: 'Altes Deck (übernommen)',
+        concepts: slides.map(function (sl, i) {
+          return { id: 'old_c' + (i + 1), title: sl.tag || ('Konzept ' + (i + 1)), slides: [sl] };
+        })
+      }, { activate: Boolean(activate) });
+      var huh = old.huhIds || {}, saved = old.savedIds || {}, notes = old.userComments || {};
+      imp.deck.concepts.forEach(function (concept, i) {
+        var oldId = slides[i].id;
+        if (!oldId) return;
+        var st = ensureConceptState(targetStore, concept.id);
+        if (huh[oldId]) st.huh = true;
+        if (saved[oldId]) st.saved = true;
+        var list = (Array.isArray(notes[oldId]) ? notes[oldId] : []).filter(function (n) { return n && typeof n.text === 'string' && n.text.trim(); });
+        if (list.length > 0) {
+          targetStore.userComments[concept.slides[0].id] = list.map(function (n) {
+            return { id: generateUUID(), author: n.author || '@du', text: n.text.trim(), createdAt: Date.now() };
+          });
+        }
+      });
+      targetStore.legacyV3Imported = true;
+      return imp.deck;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function initializeStore() {
+    var loaded = loadStore(STORE_KEY);
+    if (loaded && loaded.decks.length > 0) {
+      store = loaded;
+      if (importLegacyV3(store, SafeStorage, false)) {
+        saveStore(store, STORE_KEY);
+        migratedOnBoot = true;
+      }
+      return;
+    }
+    var fromV3 = createEmptyStore();
+    if (importLegacyV3(fromV3, SafeStorage, true)) {
+      store = fromV3;
+      migratedOnBoot = true;
+      saveStore(store, STORE_KEY);
+      return;
+    }
+    var mig = migrateLegacyStorage(SafeStorage);
+    if (mig.migrated && mig.store) {
+      store = mig.store;
+      migratedOnBoot = true;
+      return;
+    }
+    store = createEmptyStore();
+    importDeckIntoStore(store, createDemoDeckSource(), { activate: true });
+    saveStore(store, STORE_KEY);
+  }
+
+  function getActiveDeck() {
+    if (!store || !Array.isArray(store.decks) || store.decks.length === 0) return null;
+    for (var i = 0; i < store.decks.length; i++) {
+      if (store.decks[i].id === store.activeDeckId) return store.decks[i];
+    }
+    return store.decks[0];
+  }
+
+  /** C1: alle Decks, die sich im Feed mischen (mindestens das fokussierte Deck). */
+  function getFeedDecks() {
+    if (!store || !Array.isArray(store.decks)) return [];
+    var list = store.decks.filter(function (d) { return d.inFeed; });
+    if (list.length === 0) {
+      var a = getActiveDeck();
+      if (a) list = [a];
+    }
+    return list;
+  }
+
+  function getDeckById(id) {
+    for (var i = 0; i < (store.decks || []).length; i++) if (store.decks[i].id === id) return store.decks[i];
+    return null;
+  }
+
+  function countDeckSlides(deck) {
+    var total = 0;
+    if (!deck || !Array.isArray(deck.concepts)) return 0;
+    for (var i = 0; i < deck.concepts.length; i++) total += (deck.concepts[i].slides || []).length;
+    return total;
+  }
+
+  function countConceptAttempts(targetStore, conceptId) {
+    var n = 0;
+    var list = targetStore.attempts || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].conceptId === conceptId) n++;
+    }
+    return n;
+  }
+
+  // =========================================================================
+  // 8. B7: HINTERGRUND – STRUKTUR ZEIGT BEHERRSCHUNG, FARBE ZEIGT DAS THEMA
+  // =========================================================================
+  var bokehCanvas = document.getElementById('bokehCanvas');
+  var bokehCtx = bokehCanvas.getContext('2d');
+  var motionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  var reducedMotion = Boolean(motionQuery && motionQuery.matches);
+  var bgDirty = true;
+  if (motionQuery) {
+    var onMotionChange = function (e) { reducedMotion = Boolean(e.matches); bgDirty = true; };
+    if (motionQuery.addEventListener) motionQuery.addEventListener('change', onMotionChange);
+    else if (motionQuery.addListener) motionQuery.addListener(onMotionChange);
+  }
+
+  // Ruhige Themenfarben (bewusst ohne Alarmrot)
+  var TOPIC_HUES = [228, 262, 192, 165, 36, 296, 140, 208];
+  var ORB_COUNT = 24;
+  var canvasW = window.innerWidth || 360;
+  var canvasH = window.innerHeight || 640;
+  var orbs = [];
+  // Puls läuft als Welle durch die Partikel (kein Vollbild-Aufleuchten)
+  var PULSE_MS = 950;
+  var PULSE_SPREAD_MS = 320;
+  var pulseState = { color: [52, 211, 153], strength: 0, start: 0 };
+  // Schwung in Scrollrichtung: vel = Drift pro Frame, offset = federnde Verschiebung, drag = Finger-Parallaxe
+  // target = gewünschte Driftgeschwindigkeit (klingt langsam ab), vel folgt ihr weich (kein Ruck),
+  // sway = sanfter Versatz des geordneten Gitters, der langsam zurückschwingt
+  var FLOW_KICK = 1.4;
+  var FLOW_MAX = 3;
+  var flow = { vel: 0, target: 0, sway: 0, lastT: 0 };
+  var bg = { mastery: 0, hue: TOPIC_HUES[0], targetMastery: 0, targetHue: TOPIC_HUES[0] };
+
+  function hashString(str) {
+    var h = 2166136261;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul ? Math.imul(h, 16777619) : (h * 16777619) | 0;
+    }
+    return h >>> 0;
+  }
+
+  function deckHue(deck) {
+    if (!deck) return TOPIC_HUES[0];
+    return TOPIC_HUES[hashString(String(deck.id)) % TOPIC_HUES.length];
+  }
+
+  /** Ordnungsgrad 0 (Nebel) … 1 (Gitter) aus der Beherrschung eines Decks. */
+  function masteryToOrder(m) {
+    var x = Math.max(0, Math.min(1, m));
+    return x * x * (3 - 2 * x);
+  }
+
+  function backgroundParamsFor(deck, targetStore) {
+    var prog = computeDeckProgress(deck, targetStore || store);
+    return { mastery: prog.mastery, order: masteryToOrder(prog.mastery), hue: deckHue(deck) };
+  }
+
+  function setBackgroundForDeck(deck) {
+    if (!deck) return;
+    var p = backgroundParamsFor(deck, store);
+    bg.targetMastery = p.mastery;
+    bg.targetHue = p.hue;
+    bgDirty = true;
+  }
+
+  function hslToRgb(h, s, l) {
+    h = ((h % 360) + 360) % 360 / 360;
+    var r, g, b;
+    if (s === 0) { r = g = b = l; } else {
+      var hue2rgb = function (p, q, t) {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1 / 6) return p + (q - p) * 6 * t;
+        if (t < 1 / 2) return q;
+        if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+        return p;
+      };
+      var q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+      var p = 2 * l - q;
+      r = hue2rgb(p, q, h + 1 / 3);
+      g = hue2rgb(p, q, h);
+      b = hue2rgb(p, q, h - 1 / 3);
+    }
+    return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+  }
+
+  function layoutOrbHomes() {
+    var cols = Math.max(3, Math.round(Math.sqrt(ORB_COUNT * canvasW / Math.max(1, canvasH))));
+    var rows = Math.ceil(ORB_COUNT / cols);
+    for (var i = 0; i < orbs.length; i++) {
+      var cx = i % cols, cy = Math.floor(i / cols);
+      var offset = (cy % 2) ? 0.5 : 0;
+      orbs[i].col = cx;
+      orbs[i].row = cy;
+      orbs[i].hx = ((cx + 0.25 + offset * 0.5) / cols) * canvasW + canvasW * 0.12 / cols;
+      orbs[i].hy = ((cy + 0.5) / rows) * canvasH;
+    }
+  }
+
+  function initOrbs() {
+    orbs = [];
+    for (var i = 0; i < ORB_COUNT; i++) {
+      orbs.push({
+        wx: Math.random() * canvasW,
+        wy: Math.random() * canvasH,
+        vx: (Math.random() - 0.5) * 0.24,
+        vy: (Math.random() - 0.5) * 0.2 - 0.04,
+        rFog: 80 + Math.random() * 150,
+        rOrd: 16 + Math.random() * 8,
+        alphaFog: 0.12 + Math.random() * 0.14,
+        phase: Math.random() * Math.PI * 2,
+        shade: Math.random() * 2 - 1,
+        depth: 0.55 + Math.random() * 0.9
+      });
+    }
+    layoutOrbHomes();
+  }
+
+  function resizeBokeh() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvasW = window.innerWidth || 360;
+    canvasH = window.innerHeight || 640;
+    bokehCanvas.width = Math.floor(canvasW * dpr);
+    bokehCanvas.height = Math.floor(canvasH * dpr);
+    bokehCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (orbs.length === 0) initOrbs();
+    else layoutOrbHomes();
+    bgDirty = true;
+  }
+
+  /** Indirektes Feedback: die Partikel pulsieren kurz grün (richtig) oder rot (falsch). */
+  function pulseBokeh(kind) {
+    if (kind === 'correct') {
+      pulseState.color = [52, 211, 153];
+      pulseState.strength = 1;
+    } else {
+      pulseState.color = [248, 113, 113];
+      pulseState.strength = 0.85;
+    }
+    pulseState.start = (window.performance && performance.now) ? performance.now() : Date.now();
+    bgDirty = true;
+  }
+
+  /** Intensität des Pulses für ein Partikel: Welle von der Bildschirmmitte nach außen. */
+  function pulseAt(nowT, x, y) {
+    if (pulseState.strength <= 0) return 0;
+    var dx = x - canvasW / 2, dy = y - canvasH / 2;
+    var maxD = Math.hypot(canvasW / 2, canvasH / 2) || 1;
+    var delay = reducedMotion ? 0 : (Math.hypot(dx, dy) / maxD) * PULSE_SPREAD_MS;
+    var t = (nowT - pulseState.start - delay) / PULSE_MS;
+    if (t <= 0 || t >= 1) return 0;
+    var env = t < 0.14 ? t / 0.14 : Math.pow(1 - (t - 0.14) / 0.86, 2);
+    return env * pulseState.strength;
+  }
+
+  /**
+   * Sanftes Schweben beim Wechsel der Slide: nächste Slide = Partikel gleiten nach oben, zurück = nach unten.
+   * Es wird nur ein Ziel gesetzt; die Geschwindigkeit läuft im Zeichnen weich an und wieder aus.
+   */
+  function nudgeParticles(dir) {
+    if (reducedMotion || !dir) return;
+    flow.target = Math.max(-FLOW_MAX, Math.min(FLOW_MAX, flow.target - dir * FLOW_KICK));
+    bgDirty = true;
+  }
+
+  /** Ein Zeitschritt der Drift, normiert auf 60 fps (f = 1 entspricht 16,7 ms). */
+  function stepFlow(f) {
+    flow.vel += (flow.target - flow.vel) * (1 - Math.pow(0.95, f));
+    flow.target *= Math.pow(0.965, f);
+    flow.sway = (flow.sway + flow.vel * f) * Math.pow(0.985, f);
+    if (Math.abs(flow.target) < 0.002 && Math.abs(flow.vel) < 0.002) { flow.target = 0; flow.vel = 0; }
+    if (Math.abs(flow.sway) < 0.05 && flow.vel === 0) flow.sway = 0;
+  }
+
+  function hueStep(from, to, k) {
+    var d = ((to - from + 540) % 360) - 180;
+    return (from + d * k + 360) % 360;
+  }
+
+  function drawBokehFrame() {
+    var nowT = (window.performance && performance.now) ? performance.now() : Date.now();
+    var f = flow.lastT ? Math.min(3, Math.max(0.25, (nowT - flow.lastT) / 16.667)) : 1;
+    flow.lastT = nowT;
+    var dm = bg.targetMastery - bg.mastery;
+    var dh = ((bg.targetHue - bg.hue + 540) % 360) - 180;
+    if (reducedMotion) {
+      bg.mastery = bg.targetMastery;
+      bg.hue = bg.targetHue;
+      flow.vel = 0; flow.target = 0; flow.sway = 0;
+    } else {
+      bg.mastery += dm * 0.035;
+      bg.hue = hueStep(bg.hue, bg.targetHue, 0.05);
+      stepFlow(f);
+    }
+    var pulseLive = pulseState.strength > 0 && (nowT - pulseState.start) < PULSE_MS + PULSE_SPREAD_MS;
+    if (!pulseLive) pulseState.strength = 0;
+
+    var animating = Math.abs(dm) > 0.002 || Math.abs(dh) > 0.3 || pulseLive;
+    // Reduzierte Bewegung: nur neu zeichnen, wenn sich wirklich etwas ändert
+    if (reducedMotion && !animating && !bgDirty) {
+      window.requestAnimationFrame(drawBokehFrame);
+      return;
+    }
+    bgDirty = false;
+
+    bokehCtx.clearRect(0, 0, canvasW, canvasH);
+    var bgGrad = bokehCtx.createLinearGradient(0, 0, 0, canvasH);
+    bgGrad.addColorStop(0, '#06070d');
+    bgGrad.addColorStop(1, '#090c18');
+    bokehCtx.fillStyle = bgGrad;
+    bokehCtx.fillRect(0, 0, canvasW, canvasH);
+
+    var order = masteryToOrder(bg.mastery);
+    var pts = [];
+    bokehCtx.globalCompositeOperation = 'screen';
+    for (var i = 0; i < orbs.length; i++) {
+      var o = orbs[i];
+      if (!reducedMotion) {
+        var speed = 1 - order * 0.85;
+        o.wx += o.vx * speed;
+        // Drift in Scrollrichtung, tiefere Partikel bewegen sich stärker (Parallaxe)
+        o.wy += o.vy * speed + flow.vel * o.depth * f;
+        o.phase += 0.008;
+        if (o.wx < -o.rFog) o.wx = canvasW + o.rFog;
+        if (o.wx > canvasW + o.rFog) o.wx = -o.rFog;
+        if (o.wy < -o.rFog) o.wy = canvasH + o.rFog;
+        if (o.wy > canvasH + o.rFog) o.wy = -o.rFog;
+      }
+      var breathe = reducedMotion ? 0 : Math.sin(o.phase) * 2.5 * order;
+      // Nebel driftet dauerhaft weiter, das geordnete Gitter schwingt sanft aus und zurück
+      var x = o.wx + (o.hx - o.wx) * order;
+      var y = o.wy * (1 - order) + (o.hy + flow.sway * o.depth) * order + breathe;
+      var p = pulseAt(nowT, x, y);
+      var rad = (o.rFog + (o.rOrd - o.rFog) * order) * (1 + p * (reducedMotion ? 0 : 0.18));
+      var rgb = hslToRgb(bg.hue + o.shade * 16, 0.55 + 0.2 * order, 0.3 + 0.16 * order);
+      var mix = p * 0.85;
+      var r = Math.round(rgb[0] * (1 - mix) + pulseState.color[0] * mix);
+      var g = Math.round(rgb[1] * (1 - mix) + pulseState.color[1] * mix);
+      var b = Math.round(rgb[2] * (1 - mix) + pulseState.color[2] * mix);
+      var a = (o.alphaFog * (1 - order) + 0.34 * order) * (0.88 + 0.12 * Math.sin(o.phase)) + p * 0.16;
+      var col = r + ',' + g + ',' + b;
+      var rg = bokehCtx.createRadialGradient(x, y, 0, x, y, rad);
+      rg.addColorStop(0, 'rgba(' + col + ',' + a.toFixed(3) + ')');
+      rg.addColorStop(0.45 + 0.35 * order, 'rgba(' + col + ',' + (a * (0.35 + 0.4 * order)).toFixed(3) + ')');
+      rg.addColorStop(1, 'rgba(' + col + ',0)');
+      bokehCtx.fillStyle = rg;
+      bokehCtx.beginPath();
+      bokehCtx.arc(x, y, rad, 0, Math.PI * 2);
+      bokehCtx.fill();
+      pts.push({ x: x, y: y, col: o.col, row: o.row });
+    }
+    bokehCtx.globalCompositeOperation = 'source-over';
+
+    // Struktur: je höher die Beherrschung, desto deutlicher die Verbindungen im Gitter
+    if (order > 0.15) {
+      var lineRgb = hslToRgb(bg.hue, 0.6, 0.62);
+      bokehCtx.strokeStyle = 'rgba(' + lineRgb.join(',') + ',' + ((order - 0.15) * 0.22).toFixed(3) + ')';
+      bokehCtx.lineWidth = 1;
+      bokehCtx.beginPath();
+      for (var pi = 0; pi < pts.length; pi++) {
+        for (var q = pi + 1; q < pts.length; q++) {
+          var adj = (pts[q].row === pts[pi].row && pts[q].col === pts[pi].col + 1) ||
+                    (pts[q].col === pts[pi].col && pts[q].row === pts[pi].row + 1);
+          if (!adj) continue;
+          bokehCtx.moveTo(pts[pi].x, pts[pi].y);
+          bokehCtx.lineTo(pts[q].x, pts[q].y);
+        }
+      }
+      bokehCtx.stroke();
+    }
+    window.requestAnimationFrame(drawBokehFrame);
+  }
+
+  // =========================================================================
+  // 9. DOM REFERENCES & APP STATE
+  // =========================================================================
+  var feedViewportEl = document.getElementById('feedViewport');
+  var feedTrackEl = document.getElementById('feedTrack');
+  var progressBarEl = document.getElementById('progressBar');
+  var edgeGlowLeftEl = document.getElementById('edgeGlowLeft');
+  var edgeGlowRightEl = document.getElementById('edgeGlowRight');
+
+  var deckPillBtn = document.getElementById('deckPillBtn');
+  var deckPillTitleEl = document.getElementById('deckPillTitle');
+  var openStoffBtn = document.getElementById('openStoffBtn');
+  var tabHuhBadgeEl = document.getElementById('tabHuhBadge');
+  var tabSavedBadgeEl = document.getElementById('tabSavedBadge');
+
+  var actionRailEl = document.getElementById('actionRail');
+  var railHuhBtn = document.getElementById('railHuhBtn');
+  var railHuhSvg = document.getElementById('railHuhSvg');
+  var railCommentBtn = document.getElementById('railCommentBtn');
+  var railCommentCountEl = document.getElementById('railCommentCount');
+  var railSaveBtn = document.getElementById('railSaveBtn');
+  var railSaveSvg = document.getElementById('railSaveSvg');
+  var railSaveLabelEl = document.getElementById('railSaveLabel');
+
+  var commentsOverlayEl = document.getElementById('commentsOverlay');
+  var drawerHandleEl = document.getElementById('drawerHandle');
+  var commentsTitleEl = document.getElementById('commentsTitle');
+  var commentsListEl = document.getElementById('commentsList');
+  var closeCommentsBtn = document.getElementById('closeCommentsBtn');
+  var commentFormEl = document.getElementById('commentForm');
+  var commentInputEl = document.getElementById('commentInput');
+
+  var modalOverlayEl = document.getElementById('modalOverlay');
+  var closeModalBtn = document.getElementById('closeModalBtn');
+  var decksListEl = document.getElementById('decksList');
+  var deckDetailEl = document.getElementById('deckDetail');
+  var addDemoBtn = document.getElementById('addDemoBtn');
+  var goToImportBtn = document.getElementById('goToImportBtn');
+  var inspectorToggleBtn = document.getElementById('inspectorToggleBtn');
+  var inspectorSummaryEl = document.getElementById('inspectorSummary');
+  var inspectorListEl = document.getElementById('inspectorList');
+  var soundToggleBtn = document.getElementById('soundToggleBtn');
+  var vibrationToggleBtn = document.getElementById('vibrationToggleBtn');
+  var vibrationLabelEl = document.getElementById('vibrationLabel');
+  var readingToggleBtn = document.getElementById('readingToggleBtn');
+  var readingSpeedRowEl = document.getElementById('readingSpeedRow');
+  var readingSpeedInputEl = document.getElementById('readingSpeedInput');
+  var readingSpeedLabelEl = document.getElementById('readingSpeedLabel');
+  var readingPreviewEl = document.getElementById('readingPreview');
+
+  // Import DOM
+  var targetDeckSelectEl = document.getElementById('targetDeckSelect');
+  var newDeckTitleWrapEl = document.getElementById('newDeckTitleWrap');
+  var newDeckTitleInputEl = document.getElementById('newDeckTitleInput');
+  var promptPreviewEl = document.getElementById('promptPreview');
+  var copyPromptBtn = document.getElementById('copyPromptBtn');
+  var step2InputEl = document.getElementById('step2Input');
+  var loadStep2ExampleBtn = document.getElementById('loadStep2ExampleBtn');
+  var step2ErrorBoxEl = document.getElementById('step2ErrorBox');
+  var step2ErrorTitleEl = document.getElementById('step2ErrorTitle');
+  var step2ErrorListEl = document.getElementById('step2ErrorList');
+  var copyFixPromptBtn = document.getElementById('copyFixPromptBtn');
+  var importSlidesBtn = document.getElementById('importSlidesBtn');
+
+  // Test DOM
+  var runAllTestsBtn = document.getElementById('runAllTestsBtn');
+  var runA1Btn = document.getElementById('runA1Btn');
+  var runA2Btn = document.getElementById('runA2Btn');
+  var runA3Btn = document.getElementById('runA3Btn');
+  var runA4Btn = document.getElementById('runA4Btn');
+  var runA5Btn = document.getElementById('runA5Btn');
+  var runBBtn = document.getElementById('runBBtn');
+  var runCBtn = document.getElementById('runCBtn');
+  var resA1El = document.getElementById('resA1');
+  var resA2El = document.getElementById('resA2');
+  var resA3El = document.getElementById('resA3');
+  var resA4El = document.getElementById('resA4');
+  var resA5El = document.getElementById('resA5');
+  var resBEl = document.getElementById('resB');
+  var resCEl = document.getElementById('resC');
+
+  var toastPillEl = document.getElementById('toastPill');
+  var fatalBannerEl = document.getElementById('fatalBanner');
+  var fatalMsgEl = document.getElementById('fatalMsg');
+  var fatalResetBtn = document.getElementById('fatalResetBtn');
+
+  var currentMode = 'feed';
+  var feedSelector = null;
+  var feedItems = [];
+  var currentIndex = 0;
+  var feedIdle = false;
+  var sessionStats = createSessionStats();
+  var checkpointBase = createSessionStats();
+  var sinceCheckpoint = 0;
+  var streak = 0;
+  var lastActivityAt = Date.now();
+
+  var isModalOpen = false;
+  var isCommentsOpen = false;
+  var toastTimer = null;
+  var feedDirty = false;
+
+  var reviewedImportText = null;
+
+  var lastStep2Errors = [];
+  var pendingDeleteDeckId = null;
+  var pendingDeleteTimer = null;
+  var inspectorExpanded = true;
+
+  function createSessionStats() {
+    return { answered: 0, correct: 0, newLearned: 0, stageUps: 0, newlySolid: 0 };
+  }
+
+  function newSessionId() {
+    return 'sess_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  }
+
+  function showToast(msg) {
+    toastPillEl.textContent = msg;
+    toastPillEl.classList.add('is-visible');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      toastPillEl.classList.remove('is-visible');
+    }, 2400);
+  }
+
+  // ---- C2: Töne und Vibration (abschaltbar, rein ergänzend) ------------------
+  // Mitlese-Tempo: Faktor auf das Sprechtempo (1 ≈ 160 Wörter/Min.)
+  var READING_SPEEDS = [0.75, 1, 1.35, 1.7];
+  var READING_SPEED_NAMES = ['Langsam', 'Normal', 'Schnell', 'Sehr schnell'];
+
+  function loadSettings() {
+    var s = null;
+    try { s = JSON.parse(SafeStorage.getItem(SETTINGS_KEY)); } catch (e) { s = null; }
+    return {
+      sound: s && typeof s.sound === 'boolean' ? s.sound : true,
+      vibration: s && typeof s.vibration === 'boolean' ? s.vibration : true,
+      reading: s && typeof s.reading === 'boolean' ? s.reading : true,
+      readingSpeed: s && READING_SPEEDS.indexOf(s.readingSpeed) !== -1 ? s.readingSpeed : 1
+    };
+  }
+  var settings = loadSettings();
+  function saveSettings() { SafeStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
+  var vibrationSupported = typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function';
+
+  var Signals = {
+    ctx: null,
+    PATTERNS: {
+      correct: { notes: [[660, 0, 0.09], [880, 0.08, 0.13]], wave: 'sine', vib: [14] },
+      wrong: { notes: [[262, 0, 0.18]], wave: 'triangle', vib: [26, 60, 26] },
+      streak: { notes: [[660, 0, 0.08], [830, 0.07, 0.08], [990, 0.14, 0.18]], wave: 'sine', vib: [16, 40, 16, 40, 32] }
+    },
+    audio: function () {
+      if (!this.ctx) {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        try { this.ctx = new AC(); } catch (e) { return null; }
+      }
+      if (this.ctx.state === 'suspended' && this.ctx.resume) { try { this.ctx.resume(); } catch (e) {} }
+      return this.ctx;
+    },
+    tone: function (ctx, freq, start, dur, wave) {
+      var o = ctx.createOscillator();
+      var g = ctx.createGain();
+      o.type = wave;
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.exponentialRampToValueAtTime(0.06, start + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+      o.connect(g);
+      g.connect(ctx.destination);
+      o.start(start);
+      o.stop(start + dur + 0.03);
+    },
+    /** Spielt ein Signal; liefert, was tatsächlich ausgegeben wurde. */
+    play: function (kind, cfg) {
+      var c = cfg || settings;
+      var p = this.PATTERNS[kind];
+      var out = { sound: false, vibration: false };
+      if (!p) return out;
+      if (c.sound) {
+        var ctx = this.audio();
+        if (ctx) {
+          var t0 = ctx.currentTime + 0.01;
+          for (var i = 0; i < p.notes.length; i++) this.tone(ctx, p.notes[i][0], t0 + p.notes[i][1], p.notes[i][2], p.wave);
+          out.sound = true;
+        }
+      }
+      var activated = !navigator.userActivation || navigator.userActivation.hasBeenActive;
+      if (c.vibration && vibrationSupported && activated) {
+        try { out.vibration = Boolean(navigator.vibrate(p.vib)); } catch (e) {}
+      }
+      return out;
+    }
+  };
+
+  /** Serien-Logik: liefert das Signal für eine Antwort ('correct' | 'wrong' | 'streak' | null). */
+  // ---- Mitlesen: Wörter im Sprechtempo hervorheben (Untertitel ohne Stimme) ---------
+  var READ_SELECTORS = '.slide-headline, .slide-body';
+  var Reader = { timer: null, sectionEl: null, words: [], idx: 0 };
+
+  function readingEnabled() { return Boolean(settings.reading) && !reducedMotion; }
+
+  /** Dauer eines Wortes in ms: etwa Sprechtempo (~160 Wörter/Min.), lange Wörter länger, Pausen an Satzzeichen. */
+  function wordDuration(word, speed) {
+    var w = String(word || '');
+    var letters = w.replace(/[^A-Za-z0-9ÄÖÜäöüß]/g, '').length;
+    var d = Math.max(260, Math.min(720, 170 + letters * 32));
+    if (/[.!?…]["“”»«)]*$/.test(w)) d += 300;
+    else if (/[,;:–—]["“”»«)]*$/.test(w)) d += 160;
+    var f = speed || settings.readingSpeed || 1;
+    return Math.round(d / f);
+  }
+
+  function readingSpeedLabel(speed) {
+    var i = READING_SPEEDS.indexOf(speed);
+    var wpm = Math.round(160 * speed / 10) * 10;
+    return (READING_SPEED_NAMES[i] || 'Normal') + ' · ≈ ' + wpm + ' Wörter/Min.';
+  }
+
+  /** Zerlegt den Text eines Elements einmalig in Wort-Spans (.rw); Markierungen wie .hl bleiben erhalten. */
+  function wrapWords(el) {
+    if (!el || el.dataset.rwReady) return false;
+    el.dataset.rwReady = '1';
+    (function walk(node) {
+      var kids = Array.prototype.slice.call(node.childNodes);
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        if (k.nodeType === 3) {
+          var parts = k.nodeValue.split(/(\s+)/);
+          var frag = document.createDocumentFragment();
+          for (var j = 0; j < parts.length; j++) {
+            var p = parts[j];
+            if (!p) continue;
+            if (/^\s+$/.test(p)) { frag.appendChild(document.createTextNode(p)); continue; }
+            var s = document.createElement('span');
+            s.className = 'rw';
+            s.textContent = p;
+            frag.appendChild(s);
+          }
+          node.replaceChild(frag, k);
+        } else if (k.nodeType === 1) {
+          // Fehler-Scan: jedes antippbare Wort ist selbst ein Lese-Wort
+          if (k.classList.contains('error-word')) k.classList.add('rw');
+          else walk(k);
+        }
+      }
+    })(el);
+    return true;
+  }
+
+  /** Neue Slides starten mit gedimmtem Text, damit nichts aufblitzt. */
+  function prepareSlideReading(sectionEl) {
+    if (!readingEnabled()) return;
+    var els = sectionEl.querySelectorAll(READ_SELECTORS);
+    for (var i = 0; i < els.length; i++) {
+      if (wrapWords(els[i])) {
+        var ws = els[i].querySelectorAll('.rw');
+        for (var j = 0; j < ws.length; j++) ws[j].classList.add('rw-wait');
+      }
+    }
+  }
+
+  function renderSlide(item) {
+    var el = createSlideElement(item);
+    prepareSlideReading(el);
+    return el;
+  }
+
+  /** Beendet das laufende Mitlesen: alle Wörter gelten als gelesen. */
+  function finishReading() {
+    clearTimeout(Reader.timer);
+    Reader.timer = null;
+    for (var i = 0; i < Reader.words.length; i++) Reader.words[i].classList.remove('rw-wait', 'rw-now');
+    Reader.words = [];
+    Reader.idx = 0;
+  }
+
+  function readingStep() {
+    var w = Reader.words;
+    if (Reader.idx > 0 && w[Reader.idx - 1]) w[Reader.idx - 1].classList.remove('rw-now');
+    if (Reader.idx >= w.length) { Reader.words = []; Reader.idx = 0; Reader.timer = null; return; }
+    var cur = w[Reader.idx];
+    cur.classList.remove('rw-wait');
+    cur.classList.add('rw-now');
+    Reader.idx += 1;
+    Reader.timer = setTimeout(readingStep, wordDuration(cur.textContent));
+  }
+
+  /** Hebt die Wörter der gewählten Elemente einer Slide nacheinander im Sprechtempo hervor. */
+  function startReading(sectionEl, selector, delay) {
+    finishReading();
+    Reader.sectionEl = sectionEl || null;
+    if (!sectionEl) return;
+    var els = sectionEl.querySelectorAll(selector);
+    var pending = [];
+    for (var i = 0; i < els.length; i++) {
+      var fresh = wrapWords(els[i]);
+      var ws = els[i].querySelectorAll('.rw');
+      for (var j = 0; j < ws.length; j++) {
+        if (!readingEnabled()) { ws[j].classList.remove('rw-wait', 'rw-now'); continue; }
+        if (fresh) ws[j].classList.add('rw-wait');
+        if (ws[j].classList.contains('rw-wait')) pending.push(ws[j]);
+      }
+    }
+    if (pending.length === 0) return;
+    Reader.words = pending;
+    Reader.idx = 0;
+    if (delay > 0) Reader.timer = setTimeout(readingStep, delay);
+    else readingStep();
+  }
+
+  /** Beim Wechsel der Slide: vorherige fertig, aktuelle vorlesen (nur ungelesene Wörter). */
+  function readCurrentSlide() {
+    var el = feedTrackEl.children[currentIndex];
+    if (!el || el === Reader.sectionEl) return;
+    startReading(el, READ_SELECTORS, 280);
+  }
+
+  function nextStreakSignal(prevStreak, result) {
+    if (result === 'correct') {
+      var s = prevStreak + 1;
+      return { streak: s, signal: (s % 5 === 0) ? 'streak' : 'correct' };
+    }
+    return { streak: 0, signal: result === 'wrong' ? 'wrong' : null };
+  }
+
+  // =========================================================================
+  // 10. SLIDE RENDERING & INTERACTIONS
+  // =========================================================================
+  var NON_CONTENT_TYPES = { session_done: true, checkpoint: true, feed_idle: true };
+  var SPECIAL_LABELS = { boss: 'Boss-Frage', twist: 'Plot-Twist', cross: 'Querbezug' };
+
+  function isGateLockedForItem(item) {
+    if (!item || !item.slide) return false;
+    var t = item.slide.type;
+    if (NON_CONTENT_TYPES[t] || t === 'info') return false;
+    if (SELF_RATED_TYPES[t]) return item.recallPhase !== 'rated';
+    return !item.resolved;
+  }
+
+  /** B3: Vor der Antwort sind weder KI- noch eigene Kommentare lesbar. */
+  function isCommentsLockedForItem(item) {
+    if (!item || !item.slide) return false;
+    var t = item.slide.type;
+    if (SELF_RATED_TYPES[t]) return item.recallPhase === 'prompt';
+    if (t === 'swipe' || t === 'tap_error' || t === 'tap_choice') return !item.resolved;
+    return false;
+  }
+
+  function getSlideHeight() {
+    return feedViewportEl.clientHeight || window.innerHeight || 640;
+  }
+
+  function syncSlideHeights() {
+    var h = getSlideHeight();
+    var children = feedTrackEl.children;
+    for (var i = 0; i < children.length; i++) children[i].style.height = h + 'px';
+    snapToIndex(currentIndex, false);
+  }
+
+  /** B4: jedes Wort des markierten Vorkommens der Fehlerphrase ist ein Treffer. */
+  function buildTapErrorHtml(sentence, phrase, occurrence) {
+    var r = findPhraseTargets(sentence, phrase, occurrence);
+    return r.parts.map(function (tok, idx) {
+      if (!tok) return '';
+      if (/^\s+$/.test(tok)) return tok;
+      var isTarget = Boolean(r.targets[idx]);
+      return '<span class="error-word interactive-el" data-word-idx="' + idx + '" data-is-target="' + (isTarget ? '1' : '0') + '">' + escapeHtml(tok) + '</span>';
+    }).join('');
+  }
+
+  function evaluateTapError(slide, partIdx) {
+    return Boolean(findPhraseTargets(slide.text, getWrongPhrase(slide), slide.wrong_occurrence).targets[partIdx]);
+  }
+
+  function auxRowHtml(item, withGuess) {
+    return '<div class="aux-row">' +
+      '<button type="button" class="aux-btn interactive-el" data-action="no-clue">Kein Plan</button>' +
+      (withGuess ? '<button type="button" class="aux-btn guess-chip interactive-el" data-action="guess" aria-pressed="false">geraten</button>' : '') +
+    '</div>';
+  }
+
+  function swipeMeterHtml() {
+    var half = 50 / 210;
+    var commit = SWIPE_COMMIT_PX * half, sure = SWIPE_SURE_PX * half;
+    return '<div class="swipe-meter" aria-hidden="true">' +
+      '<span class="swipe-meter-label"></span>' +
+      '<span class="swipe-meter-track"></span>' +
+      '<span class="swipe-meter-fill"></span>' +
+      '<span class="swipe-meter-tick is-commit" style="left:' + (50 - commit).toFixed(1) + '%"></span>' +
+      '<span class="swipe-meter-tick is-commit" style="left:' + (50 + commit).toFixed(1) + '%"></span>' +
+      '<span class="swipe-meter-tick" style="left:' + (50 - sure).toFixed(1) + '%"></span>' +
+      '<span class="swipe-meter-tick" style="left:' + (50 + sure).toFixed(1) + '%"></span>' +
+    '</div>';
+  }
+
+  function pickLabel(pick) { return pick === 'bullshit' ? 'Bullshit' : 'Stimmt'; }
+
+  function createSlideElement(item) {
+    var slide = item.slide;
+    var section = document.createElement('section');
+    section.className = 'feed-slide';
+    section.style.height = getSlideHeight() + 'px';
+    section.dataset.slideId = slide.id || slide.type;
+    if (item.deckId) section.dataset.deckId = item.deckId;
+
+    if (slide.type === 'checkpoint' || slide.type === 'feed_idle') {
+      section.innerHTML = '<div class="slide-inner">' + (slide.type === 'checkpoint' ? checkpointHtml(item) : idleHtml(item)) + '</div>';
+      return section;
+    }
+
+    var metaHtml =
+      '<div class="slide-meta">' +
+        '<span class="concept-pill">' + escapeHtml(item.conceptTitle) + '</span>' +
+        '<span class="type-pill">' + escapeHtml(TYPE_LABELS[slide.type] || slide.type) + '</span>' +
+        (item.isRetry ? '<span class="repeat-pill">' + (item.followUp ? 'Check' : 'Wiederholung') + '</span>' : '') +
+        (item.isPretest ? '<span class="pretest-pill">Erst schätzen</span>' : '') +
+        (item.special ? '<span class="special-pill">' + escapeHtml(SPECIAL_LABELS[item.special] || '') + '</span>' : '') +
+      '</div>';
+    if (item.special) section.classList.add('is-special');
+
+    if (slide.type === 'info') {
+      var bodyHtml = slide.subtext ? '<p class="slide-body">' + escapeHtml(slide.subtext) + '</p>' : '';
+      section.innerHTML =
+        '<div class="slide-inner">' +
+          metaHtml +
+          '<h2 class="slide-headline">' + formatBold(slide.text) + '</h2>' +
+          bodyHtml +
+          (slide.sourceRef ? '<div class="source-line">Quelle: ' + escapeHtml(slide.sourceRef) + '</div>' : '') +
+        '</div>';
+      return section;
+    }
+
+    var withGuess = !item.isPretest;
+
+    if (slide.type === 'swipe') {
+      var leftPick = SWIPE_MAP.left, rightPick = SWIPE_MAP.right;
+      var lead = item.special === 'twist' ? '<p class="exam-hint">Achtung, Plot-Twist: Stimmt das wirklich?</p>' : '';
+      section.innerHTML =
+        '<div class="slide-inner">' +
+          metaHtml + lead +
+          '<div class="swipe-stage">' +
+            '<p class="slide-headline">' + formatBold(slide.text) + '</p>' +
+          '</div>' +
+          swipeMeterHtml() +
+          '<div class="after-mount"></div>' +
+        '</div>' +
+        '<div class="gate-controls thumb-zone">' +
+          auxRowHtml(item, withGuess) +
+          '<div class="swipe-hint">← ' + pickLabel(leftPick) + ' · wischen · ' + pickLabel(rightPick) + ' → &nbsp;|&nbsp; weit wischen = sicher</div>' +
+          '<div class="btn-row-2">' +
+            '<button type="button" class="pill-btn ' + (leftPick === 'bullshit' ? 'pill-btn-coral' : 'pill-btn-green') + ' interactive-el" data-action="swipe" data-pick="' + leftPick + '">' + pickLabel(leftPick) + '</button>' +
+            '<button type="button" class="pill-btn ' + (rightPick === 'bullshit' ? 'pill-btn-coral' : 'pill-btn-green') + ' interactive-el" data-action="swipe" data-pick="' + rightPick + '">' + pickLabel(rightPick) + '</button>' +
+          '</div>' +
+        '</div>';
+      section.classList.add('has-thumb');
+      return section;
+    }
+
+    if (slide.type === 'tap_error') {
+      section.innerHTML =
+        '<div class="slide-inner">' +
+          metaHtml +
+          '<p class="slide-headline tap-sentence">' + buildTapErrorHtml(slide.text, getWrongPhrase(slide), slide.wrong_occurrence) + '</p>' +
+          '<div class="swipe-hint tap-hint">Tippe auf die falsche Stelle</div>' +
+          '<div class="after-mount"></div>' +
+          auxRowHtml(item, withGuess) +
+        '</div>';
+      return section;
+    }
+
+    if (slide.type === 'tap_choice') {
+      var opts = item.displayOptions || slide.options || [];
+      var optButtons = opts.map(function (opt, idx) {
+        return '<button type="button" class="pill-btn choice-btn interactive-el" data-action="choice" data-idx="' + idx + '">' + escapeHtml(opt) + '</button>';
+      }).join('');
+
+      section.innerHTML =
+        '<div class="slide-inner">' +
+          metaHtml +
+          '<p class="slide-headline">' + formatBold(slide.text) + '</p>' +
+          '<div class="after-mount"></div>' +
+        '</div>' +
+        '<div class="gate-controls thumb-zone is-choice">' + optButtons + auxRowHtml(item, withGuess) + '</div>';
+      section.classList.add('has-thumb');
+      return section;
+    }
+
+    section.classList.add('is-recall');
+
+    if (slide.type === 'exam_task') {
+      // B6: Jetzt auf Papier – Musterlösung erst nach dem Aufdecken im DOM
+      section.innerHTML =
+        '<div class="slide-inner">' +
+          metaHtml +
+          '<p class="slide-headline">' + formatBold(slide.task) + '</p>' +
+          '<p class="exam-hint">Löse die Aufgabe auf Papier. Dann Musterlösung aufdecken und ehrlich selbst bewerten.</p>' +
+          '<div class="gate-controls recall-prompt-controls">' +
+            '<button type="button" class="pill-btn pill-btn-accent interactive-el" data-action="recall-reveal">Musterlösung zeigen</button>' +
+            auxRowHtml(item, false) +
+          '</div>' +
+          '<div class="recall-mount"></div>' +
+          '<div class="after-mount"></div>' +
+        '</div>';
+      return section;
+    }
+
+    // recall (A4: Antwort und Kernpunkte erst nach dem Aufdecken im DOM)
+    section.innerHTML =
+      '<div class="slide-inner">' +
+        metaHtml +
+        '<p class="slide-headline">' + formatBold(slide.prompt) + '</p>' +
+        '<div class="gate-controls recall-prompt-controls">' +
+          '<button type="button" class="pill-btn pill-btn-accent interactive-el" data-action="recall-reveal">Aufdecken</button>' +
+          auxRowHtml(item, false) +
+        '</div>' +
+        '<div class="recall-mount"></div>' +
+        '<div class="after-mount"></div>' +
+      '</div>';
+    return section;
+  }
+
+  function tightNotesHtml() {
+    return getFeedDecks().map(function (d) {
+      var plan = computeExamPlan(d, store, Date.now());
+      return plan && plan.tooTight ? '<div class="tight-note"><strong>' + escapeHtml(d.title) + ':</strong> ' + escapeHtml(describeExamPlan(plan)) + '</div>' : '';
+    }).join('');
+  }
+
+  function checkpointHtml(item) {
+    var d = item.delta;
+    var headline, sub;
+    if (d.newlySolid > 0) {
+      headline = d.newlySolid + ' ' + (d.newlySolid === 1 ? 'Konzept sitzt' : 'Konzepte sitzen') + ' neu';
+    } else if (d.stageUps > 0) {
+      headline = d.stageUps + ' ' + (d.stageUps === 1 ? 'Konzept' : 'Konzepte') + ' eine Stufe weiter';
+    } else if (d.newLearned > 0) {
+      headline = d.newLearned + ' ' + (d.newLearned === 1 ? 'neues Konzept' : 'neue Konzepte') + ' angelegt';
+    } else {
+      headline = d.correct + ' von ' + d.answered + ' richtig';
+    }
+    sub = d.answered + ' Antworten seit dem letzten Checkpoint, ' + d.correct + ' richtig. Wisch weiter – der Feed läuft.';
+    return '<span class="type-pill">Checkpoint</span>' +
+      '<p class="checkpoint-big">' + escapeHtml(headline) + '</p>' +
+      '<p class="checkpoint-sub">' + escapeHtml(sub) + '</p>' +
+      tightNotesHtml() +
+      '<div class="swipe-on-hint">↑ weiter wischen</div>';
+  }
+
+  function formatRelative(ms, now) {
+    var diff = ms - now;
+    if (diff <= 0) return 'jetzt';
+    var mins = Math.ceil(diff / 60000);
+    if (mins < 60) return 'in ' + mins + ' Min.';
+    var hours = Math.round(diff / 3600000);
+    if (hours < 24) return 'in ' + hours + ' Std.';
+    var days = Math.round(diff / DAY_MS);
+    return days <= 1 ? 'morgen' : 'in ' + days + ' Tagen';
+  }
+
+  function idleHtml(item) {
+    var now = Date.now();
+    var nextDue = feedSelector ? feedSelector.nextDueAt() : null;
+    var when = nextDue ? 'Nächste Wiederholung ' + formatRelative(nextDue, now) + '.' : 'Alles, was es gibt, hast du gesehen.';
+    var deferredHtml = item.deferredCount > 0
+      ? '<div class="deferred-note">' + item.deferredCount + ' ' + (item.deferredCount === 1 ? 'Wiederholung wandert' : 'Wiederholungen wandern') + ' wegen des Abstands in die nächste Sitzung.</div>'
+      : '';
+    return '<span class="type-pill">Pause</span>' +
+      '<h2 class="slide-headline">Gerade nichts fällig und nichts Neues.</h2>' +
+      '<p class="checkpoint-sub">' + escapeHtml(when) + ' Heute: ' + sessionStats.answered + ' Antworten, ' + sessionStats.correct + ' richtig.</p>' +
+      deferredHtml +
+      tightNotesHtml() +
+      '<div class="gate-controls" style="margin-top:8px;">' +
+        '<button type="button" class="pill-btn interactive-el" style="width:100%;max-width:280px;" data-action="free-practice">Trotzdem weiterüben</button>' +
+        '<button type="button" class="pill-btn interactive-el" style="width:100%;max-width:280px;" data-action="open-decks">Weitere Decks in den Feed</button>' +
+      '</div>';
+  }
+
+  /** A4/B6: deckt die Lösung eines selbst bewerteten Formats auf – als schlichter Text, ohne Boxen. */
+  function revealRecallItem(item, sectionEl, noClue) {
+    if (!item || !item.slide || !SELF_RATED_TYPES[item.slide.type] || item.recallPhase !== 'prompt') return false;
+    item.recallPhase = 'revealed';
+    var slide = item.slide;
+    var isExam = slide.type === 'exam_task';
+
+    var promptControls = sectionEl.querySelector('.recall-prompt-controls');
+    if (promptControls) promptControls.style.display = 'none';
+
+    var mountEl = sectionEl.querySelector('.recall-mount');
+    if (mountEl) {
+      var points = isExam ? (slide.rubric || []) : (slide.keypoints || []);
+      var listHtml = points.length
+        ? '<ul class="reveal-points">' + points.map(function (kp) { return '<li>' + escapeHtml(kp) + '</li>'; }).join('') + '</ul>'
+        : '';
+      var rateHtml = noClue ? '' : (isExam
+        ? '<div class="btn-row-3 rate-row">' +
+            '<button type="button" class="pill-btn pill-btn-green interactive-el" data-action="recall-rate" data-rate="correct">Gelöst</button>' +
+            '<button type="button" class="pill-btn interactive-el" data-action="recall-rate" data-rate="partial">Teilweise</button>' +
+            '<button type="button" class="pill-btn pill-btn-coral interactive-el" data-action="recall-rate" data-rate="wrong">Nicht gelöst</button>' +
+          '</div>'
+        : '<div class="btn-row-2 rate-row">' +
+            '<button type="button" class="pill-btn pill-btn-green interactive-el" data-action="recall-rate" data-rate="correct">Gewusst</button>' +
+            '<button type="button" class="pill-btn pill-btn-coral interactive-el" data-action="recall-rate" data-rate="wrong">Nicht gewusst</button>' +
+          '</div>');
+
+      mountEl.innerHTML =
+        '<div class="recall-answer-wrap">' +
+          (isExam ? '<span class="reveal-label">Musterlösung</span>' : '') +
+          '<p class="reveal-answer' + (isExam ? ' is-solution' : '') + '">' + escapeHtml(isExam ? slide.solution : slide.answer) + '</p>' +
+          listHtml +
+          rateHtml +
+        '</div>';
+    }
+    sectionEl.classList.add('is-revealed');
+    startReading(sectionEl, '.reveal-answer', 120);
+    syncActionRail();
+    return true;
+  }
+
+  /** Merkt sich das Urteil einer Antwort; angezeigt wird es von renderAfterAnswer. */
+  function setVerdict(item, kind, title) {
+    item.verdict = { kind: kind, title: title };
+  }
+
+  function truthLabel(slide) { return slide.is_bullshit ? 'Bullshit' : 'Stimmt'; }
+
+  /** Kurzes Urteil (B1: Vorab-Frage neutral, B2: Kein Plan/sicher). */
+  function feedbackFor(item, result, confidence) {
+    if (result === 'unknown') return { kind: 'neutral', title: 'Kein Plan' };
+    if (item.isPretest) {
+      return result === 'correct' ? { kind: 'ok', title: 'Gut geschätzt' } : { kind: 'neutral', title: 'Nicht ganz' };
+    }
+    if (result === 'correct') return { kind: 'ok', title: confidence === 'unsure' ? 'Richtig · geraten' : 'Richtig' };
+    return { kind: 'err', title: confidence === 'sure' ? 'Sicher, aber daneben' : 'Daneben' };
+  }
+
+  /**
+   * Nach der Antwort: ein farbiges Status-Wort, EIN erklärender Satz, der Rest hinter „Mehr dazu“.
+   * B1: bei der Vorab-Frage ist der Merksatz der Erklärung die Auflösung. B8: Skriptstelle.
+   * C3: Plot-Twist wird sofort aufgelöst.
+   */
+  function renderAfterAnswer(item, sectionEl) {
+    var mount = sectionEl.querySelector('.after-mount');
+    if (!mount) return;
+    var slide = item.slide;
+    var info = item.resolutionInfo;
+    var isSelf = Boolean(SELF_RATED_TYPES[slide.type]);
+    var v = item.verdict || null;
+
+    var status = v ? v.title : '';
+    var kind = v ? v.kind : 'neutral';
+    if (item.special === 'twist') status = 'Plot-Twist aufgelöst' + (status ? ' · ' + status : '');
+
+    var main = '';
+    var extra = [];
+    if (isSelf) {
+      if (info) { extra.push(formatBold(info.text)); if (info.subtext) extra.push(escapeHtml(info.subtext)); }
+    } else if (item.isPretest && info) {
+      main = formatBold(info.text);
+      if (slide.fix) extra.push(escapeHtml(slide.fix));
+      if (info.subtext) extra.push(escapeHtml(info.subtext));
+    } else {
+      main = slide.fix ? escapeHtml(slide.fix) : '';
+      if (info) { extra.push(formatBold(info.text)); if (info.subtext) extra.push(escapeHtml(info.subtext)); }
+      if (!main && extra.length) main = extra.shift();
+    }
+
+    var src = slide.sourceRef || (info && info.sourceRef) || '';
+    var srcHtml = src ? '<span class="source-line">' + escapeHtml(src) + '</span>' : '';
+
+    mount.innerHTML =
+      '<div class="reveal">' +
+        (status ? '<span class="reveal-status is-' + kind + '">' + escapeHtml(status) + '</span>' : '') +
+        (main ? '<p class="reveal-main">' + main + '</p>' : '') +
+        (extra.length
+          ? '<button type="button" class="reveal-more interactive-el" data-action="reveal-more" aria-expanded="false">Mehr dazu</button>' +
+            '<div class="reveal-extra" hidden>' + extra.map(function (t) { return '<p>' + t + '</p>'; }).join('') + srcHtml + '</div>'
+          : srcHtml) +
+      '</div>';
+    // Mitlesen: die Frage gilt als gelesen, jetzt führt die Hervorhebung durch die Auflösung
+    if (main) startReading(sectionEl, '.reveal-main', 120);
+    else finishReading();
+  }
+
+  function hideAuxRow(sectionEl) {
+    var rows = sectionEl.querySelectorAll('.aux-row');
+    for (var i = 0; i < rows.length; i++) rows[i].classList.add('is-answered');
+  }
+
+  function finalizeInteractiveAnswer(item, sectionEl, result, confidence) {
+    ensureSessionFresh();
+    item.resolved = true;
+    item.result = result;
+    item.isCorrect = result === 'correct';
+    item.confidence = confidence || '';
+
+    var rec = recordAttemptInStore(store, {
+      conceptId: item.conceptId || item.slide.conceptId,
+      slideId: item.slide.id,
+      type: item.slide.type,
+      result: result,
+      confidence: confidence || '',
+      pretest: item.isPretest,
+      special: item.special,
+      now: Date.now(),
+      sessionId: currentSessionId
+    });
+
+    if (!item.isPretest && !item.special) {
+      sessionStats.answered += 1;
+      if (result === 'correct') sessionStats.correct += 1;
+    }
+    if (rec.prevStage === 0 && rec.state.stage >= 1) sessionStats.newLearned += 1;
+    if (rec.state.stage === 3 && rec.prevStage < 3) sessionStats.newlySolid += 1;
+    else if (rec.state.stage > rec.prevStage && rec.prevStage > 0) sessionStats.stageUps += 1;
+
+    if (currentMode === 'feed' && feedSelector) feedSelector.onAnswered(item, result, confidence);
+    if (sectionEl) {
+      sectionEl.classList.add('is-answered');
+      hideAuxRow(sectionEl);
+      renderAfterAnswer(item, sectionEl);
+    }
+    saveStore(store, STORE_KEY);
+
+    // C2 + B7: Signale ergänzen nur – alles ist auch sichtbar
+    if (item.isPretest) {
+      // B1: richtiges Schätzen wird belohnt, ein Fehler bleibt ohne negatives Signal
+      if (result === 'correct') { Signals.play('correct'); pulseBokeh('correct'); }
+    } else {
+      var sig = nextStreakSignal(streak, result);
+      streak = sig.streak;
+      pulseBokeh(result === 'correct' ? 'correct' : 'wrong');
+      if (sig.signal) Signals.play(sig.signal);
+      if (sig.signal === 'streak') showToast('Serie: ' + streak + ' richtig in Folge');
+    }
+    var deck = getDeckById(item.deckId) || findDeckForConcept(store, item.conceptId);
+    if (deck) setBackgroundForDeck(deck);
+    syncActionRail();
+  }
+
+  function selectionConfidence(item) {
+    return item.guess ? 'unsure' : '';
+  }
+
+  function handleSwipePick(item, sectionEl, pickedBullshit, confidence) {
+    if (!item || item.resolved) return;
+    var isCorrect = pickedBullshit === Boolean(item.slide.is_bullshit);
+    var conf = item.guess ? 'unsure' : (confidence || '');
+    var btns = sectionEl.querySelectorAll('[data-action="swipe"]');
+    for (var i = 0; i < btns.length; i++) btns[i].disabled = true;
+    var zone = sectionEl.querySelector('.thumb-zone');
+    if (zone) zone.classList.add('is-answered');
+    var result = isCorrect ? 'correct' : 'wrong';
+    var fb = feedbackFor(item, result, conf);
+    setVerdict(item, fb.kind, fb.title + ' · ' + truthLabel(item.slide));
+    finalizeInteractiveAnswer(item, sectionEl, result, conf);
+  }
+
+  function handleTapErrorPick(item, sectionEl, wordEl) {
+    if (!item || item.resolved) return;
+    var isTarget = wordEl.dataset.isTarget === '1';
+    var trueEls = sectionEl.querySelectorAll('.error-word[data-is-target="1"]');
+    for (var i = 0; i < trueEls.length; i++) trueEls[i].classList.add('is-correct-word');
+    if (!isTarget) wordEl.classList.add('is-wrong-word');
+    var conf = selectionConfidence(item);
+    var result = isTarget ? 'correct' : 'wrong';
+    var fb = feedbackFor(item, result, conf);
+    setVerdict(item, fb.kind, fb.title);
+    finalizeInteractiveAnswer(item, sectionEl, result, conf);
+  }
+
+  function markChoiceButtons(sectionEl, correctIdx, pickedIdx) {
+    var btns = sectionEl.querySelectorAll('[data-action="choice"]');
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      b.disabled = true;
+      var idx = Number(b.dataset.idx);
+      if (idx === correctIdx) b.classList.add('is-correct');
+      else if (idx === pickedIdx) b.classList.add('is-wrong');
+      else b.classList.add('is-dimmed');
+    }
+  }
+
+  function handleChoicePick(item, sectionEl, pickedIdx) {
+    if (!item || item.resolved) return;
+    var correctIdx = typeof item.displayCorrectIndex === 'number' ? item.displayCorrectIndex : item.slide.correct_index;
+    var isCorrect = pickedIdx === correctIdx;
+    markChoiceButtons(sectionEl, correctIdx, isCorrect ? -1 : pickedIdx);
+    var conf = selectionConfidence(item);
+    var result = isCorrect ? 'correct' : 'wrong';
+    var fb = feedbackFor(item, result, conf);
+    setVerdict(item, fb.kind, fb.title);
+    finalizeInteractiveAnswer(item, sectionEl, result, conf);
+  }
+
+  /** rate: 'correct' | 'partial' | 'wrong' (B6: Teilweise = richtig, aber unsicher – hebt keine Stufe). */
+  function handleRecallRating(item, sectionEl, rate) {
+    if (!item || item.resolved || item.recallPhase !== 'revealed') return;
+    if (rate === true) rate = 'correct';
+    if (rate === false) rate = 'wrong';
+    item.recallPhase = 'rated';
+
+    var row = sectionEl.querySelector('.rate-row');
+    if (row) row.style.display = 'none';
+    var isExam = item.slide.type === 'exam_task';
+    var verdicts = {
+      correct: { kind: 'ok', title: isExam ? 'Gelöst' : 'Gewusst' },
+      partial: { kind: 'neutral', title: 'Teilweise · noch nicht sicher' },
+      wrong: { kind: 'err', title: (isExam ? 'Nicht gelöst' : 'Nicht gewusst') + ' · kommt wieder' }
+    };
+    setVerdict(item, verdicts[rate].kind, verdicts[rate].title);
+    finalizeInteractiveAnswer(item, sectionEl, rate === 'wrong' ? 'wrong' : 'correct', rate === 'partial' ? 'unsure' : '');
+  }
+
+  /** B2: „Kein Plan“ zeigt die Lösung, protokolliert unknown und plant eine andere Variante ein. */
+  function handleNoClue(item, sectionEl) {
+    if (!item || item.resolved || item.recallPhase === 'rated') return;
+    var slide = item.slide;
+    if (slide.type === 'swipe') {
+      var btns = sectionEl.querySelectorAll('[data-action="swipe"]');
+      for (var i = 0; i < btns.length; i++) btns[i].disabled = true;
+      var zone = sectionEl.querySelector('.thumb-zone');
+      if (zone) zone.classList.add('is-answered');
+      setVerdict(item, 'neutral', 'Kein Plan · ' + truthLabel(slide));
+    } else if (slide.type === 'tap_error') {
+      var trueEls = sectionEl.querySelectorAll('.error-word[data-is-target="1"]');
+      for (var j = 0; j < trueEls.length; j++) trueEls[j].classList.add('is-correct-word');
+      setVerdict(item, 'neutral', 'Kein Plan');
+    } else if (slide.type === 'tap_choice') {
+      var correctIdx = typeof item.displayCorrectIndex === 'number' ? item.displayCorrectIndex : slide.correct_index;
+      markChoiceButtons(sectionEl, correctIdx, -1);
+      setVerdict(item, 'neutral', 'Kein Plan');
+    } else if (SELF_RATED_TYPES[slide.type]) {
+      revealRecallItem(item, sectionEl, true);
+      item.recallPhase = 'rated';
+      setVerdict(item, 'neutral', 'Kein Plan · kommt wieder');
+    } else {
+      return;
+    }
+    finalizeInteractiveAnswer(item, sectionEl, 'unknown', '');
+  }
+
+  function itemForSection(sectionEl) {
+    var slideIdx = Array.prototype.indexOf.call(feedTrackEl.children, sectionEl);
+    return feedItems[slideIdx] || null;
+  }
+
+  // Event delegation for all interactive slide controls
+  feedTrackEl.addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-action], .error-word, #backToFeedBtn');
+    if (!btn) return;
+
+    if (btn.id === 'backToFeedBtn') {
+      buildFeed('feed', false);
+      return;
+    }
+
+    var action = btn.dataset.action;
+    if (action === 'restart-session') {
+      buildFeed('feed', false);
+      return;
+    }
+    if (action === 'free-practice') {
+      if (feedSelector && currentMode === 'feed') {
+        feedSelector.freePractice = true;
+        resumeFeed(true);
+      } else {
+        buildFeed('feed', true);
+      }
+      return;
+    }
+    if (action === 'open-decks') {
+      openModal('decks');
+      return;
+    }
+
+    var sectionEl = btn.closest('.feed-slide');
+    if (!sectionEl) return;
+    var item = itemForSection(sectionEl);
+    if (!item) return;
+
+    if (btn.classList.contains('error-word')) {
+      handleTapErrorPick(item, sectionEl, btn);
+      return;
+    }
+
+    if (action === 'swipe') {
+      handleSwipePick(item, sectionEl, btn.dataset.pick === 'bullshit', '');
+    } else if (action === 'choice') {
+      handleChoicePick(item, sectionEl, Number(btn.dataset.idx));
+    } else if (action === 'recall-reveal') {
+      revealRecallItem(item, sectionEl);
+    } else if (action === 'toggle-kp') {
+      btn.classList.toggle('is-checked');
+    } else if (action === 'recall-rate') {
+      handleRecallRating(item, sectionEl, btn.dataset.rate);
+    } else if (action === 'no-clue') {
+      handleNoClue(item, sectionEl);
+    } else if (action === 'reveal-more') {
+      var extraEl = btn.nextElementSibling;
+      if (extraEl) {
+        var open = extraEl.hasAttribute('hidden');
+        if (open) extraEl.removeAttribute('hidden'); else extraEl.setAttribute('hidden', '');
+        btn.textContent = open ? 'Weniger' : 'Mehr dazu';
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+    } else if (action === 'guess') {
+      item.guess = !item.guess;
+      btn.classList.toggle('is-on', item.guess);
+      btn.setAttribute('aria-pressed', item.guess ? 'true' : 'false');
+    }
+  });
+
+  // ---- C1: Endlos-Feed ---------------------------------------------------------
+  function ensureSessionFresh() {
+    var now = Date.now();
+    if (now - lastActivityAt > SESSION_IDLE_MS || startOfLocalDay(now) !== startOfLocalDay(lastActivityAt)) {
+      currentSessionId = newSessionId();
+      if (feedSelector) feedSelector.rollSession(currentSessionId);
+    }
+    lastActivityAt = now;
+  }
+
+  function statsDelta() {
+    var d = {};
+    Object.keys(sessionStats).forEach(function (k) { d[k] = sessionStats[k] - (checkpointBase[k] || 0); });
+    return d;
+  }
+
+  function pushFeedItem(item) {
+    feedItems.push(item);
+    feedTrackEl.appendChild(renderSlide(item));
+  }
+
+  function appendNextFromSelector() {
+    if (!feedSelector) return false;
+    // Statt „Runde durch“: ein überswipebarer Checkpoint
+    if (sinceCheckpoint >= CHECKPOINT_EVERY) {
+      sinceCheckpoint = 0;
+      var cp = { slide: { id: 'checkpoint_' + feedItems.length, type: 'checkpoint' }, resolved: true, delta: statsDelta() };
+      checkpointBase = Object.assign({}, sessionStats);
+      pushFeedItem(cp);
+      return true;
+    }
+    var nextRes = feedSelector.next();
+    saveStore(store, STORE_KEY);
+
+    if (nextRes.done) {
+      feedIdle = true;
+      pushFeedItem({
+        slide: { id: 'feed_idle_' + feedItems.length, type: 'feed_idle' },
+        conceptTitle: '',
+        deferredCount: nextRes.deferredCount || 0,
+        resolved: true
+      });
+      return true;
+    }
+
+    feedIdle = false;
+    sinceCheckpoint += 1;
+    pushFeedItem(nextRes);
+    return true;
+  }
+
+  /** Vom „Nichts fällig“-Zustand aus weitermachen, ohne den Feed neu zu starten. */
+  function resumeFeed(stepAfter) {
+    ensureSessionFresh();
+    var res = feedSelector.next();
+    saveStore(store, STORE_KEY);
+    if (res.done) {
+      showToast('Gerade nichts fällig – schau später wieder rein');
+      snapToIndex(currentIndex, true);
+      return false;
+    }
+    feedIdle = false;
+    sinceCheckpoint += 1;
+    pushFeedItem(res);
+    if (stepAfter) snapToIndex(feedItems.length - 1, true);
+    return true;
+  }
+
+  function feedDeckLabel(decks) {
+    if (decks.length === 1) return decks[0].title;
+    return decks.length + ' Decks';
+  }
+
+  function buildReviewItems(decks, mode) {
+    var items = [];
+    decks.forEach(function (deck) {
+      (deck.concepts || []).forEach(function (concept) {
+        var st = ensureConceptState(store, concept.id);
+        if (mode === 'huh' && !st.huh) return;
+        if (mode === 'saved' && !st.saved) return;
+        var info = null, questions = [];
+        concept.slides.forEach(function (sl) {
+          if (sl.type === 'info') { if (!info) info = sl; } else questions.push(sl);
+        });
+        // B1: auch hier zuerst abrufen; die Erklärung erscheint nach der ersten Antwort
+        var ordered = questions.length ? questions : (info ? [info] : []);
+        ordered.forEach(function (sl, qi) {
+          var item = {
+            slide: sl,
+            conceptId: concept.id,
+            conceptTitle: concept.title,
+            deckId: deck.id,
+            isRetry: false,
+            resolved: sl.type === 'info',
+            recallPhase: SELF_RATED_TYPES[sl.type] ? 'prompt' : null,
+            resolutionInfo: (qi === 0 && questions.length && info) ? info : null,
+            isCorrect: null,
+            guess: false
+          };
+          if (sl.type === 'tap_choice') {
+            var sh = shuffleChoiceOptions(sl.options, sl.correct_index, Math.random);
+            item.displayOptions = sh.displayOptions;
+            item.displayCorrectIndex = sh.displayCorrectIndex;
+          }
+          items.push(item);
+        });
+      });
+    });
+    // B1: nie zwei info-Slides direkt hintereinander
+    for (var i = 1; i < items.length; i++) {
+      if (items[i].slide.type === 'info' && items[i - 1].slide.type === 'info') {
+        for (var j = i + 1; j < items.length; j++) {
+          if (items[j].slide.type !== 'info') {
+            var tmp = items[i]; items[i] = items[j]; items[j] = tmp;
+            break;
+          }
+        }
+      }
+    }
+    return items;
+  }
+
+  function buildFeed(mode, freePractice) {
+    currentMode = mode || 'feed';
+    currentSessionId = newSessionId();
+    lastActivityAt = Date.now();
+    feedDirty = false;
+    var decks = getFeedDecks();
+    deckPillTitleEl.textContent = decks.length ? feedDeckLabel(decks) : 'BrainFeed';
+
+    var modeBtns = document.querySelectorAll('.mode-tab');
+    for (var m = 0; m < modeBtns.length; m++) {
+      modeBtns[m].classList.toggle('is-active', modeBtns[m].dataset.mode === currentMode);
+    }
+
+    feedItems = [];
+    feedTrackEl.innerHTML = '';
+    currentIndex = 0;
+    feedIdle = false;
+    sessionStats = createSessionStats();
+    checkpointBase = createSessionStats();
+    sinceCheckpoint = 0;
+    streak = 0;
+    feedSelector = null;
+    setBackgroundForDeck(decks[0] || getActiveDeck());
+
+    if (currentMode === 'feed' && decks.length) {
+      feedSelector = new FeedSelector(decks, store, { freePractice: Boolean(freePractice), sessionId: currentSessionId, specials: true });
+      appendNextFromSelector();
+      snapToIndex(0, false);
+      updateModeBadges();
+      syncActionRail();
+      updateProgressBar();
+      announceTightPlans(decks);
+      return;
+    }
+
+    feedItems = buildReviewItems(decks, currentMode);
+
+    if (feedItems.length === 0) {
+      var emptySec = document.createElement('section');
+      emptySec.className = 'feed-slide';
+      emptySec.style.height = getSlideHeight() + 'px';
+      var title = currentMode === 'huh' ? 'Alles klar bisher' : 'Merkliste ist leer';
+      var copy = currentMode === 'huh'
+        ? 'Doppeltippe irgendwo auf eine Slide oder tippe rechts auf „Hä?“, um unsichere Konzepte zu sammeln.'
+        : 'Tippe rechts auf das Lesezeichen, um wichtige Konzepte für später zu merken.';
+      emptySec.innerHTML =
+        '<div class="slide-inner">' +
+          '<h2 class="slide-headline" style="font-size:1.45rem;">' + escapeHtml(title) + '</h2>' +
+          '<p class="slide-body">' + escapeHtml(copy) + '</p>' +
+          '<button type="button" id="backToFeedBtn" class="pill-btn interactive-el" style="margin-top:8px;">Zurück zum Feed</button>' +
+        '</div>';
+      feedTrackEl.appendChild(emptySec);
+      actionRailEl.classList.add('is-hidden');
+      snapToIndex(0, false);
+      updateModeBadges();
+      updateProgressBar();
+      return;
+    }
+
+    var frag = document.createDocumentFragment();
+    for (var fi = 0; fi < feedItems.length; fi++) frag.appendChild(renderSlide(feedItems[fi]));
+    feedTrackEl.appendChild(frag);
+    actionRailEl.classList.remove('is-hidden');
+    snapToIndex(0, false);
+    updateModeBadges();
+    syncActionRail();
+    updateProgressBar();
+  }
+
+  /** B5: Wird die Zeit zu knapp, sagt die App das offen. */
+  function announceTightPlans(decks) {
+    var now = Date.now();
+    for (var i = 0; i < decks.length; i++) {
+      var plan = computeExamPlan(decks[i], store, now);
+      if (plan && plan.tooTight) {
+        showToast(decks[i].title + ': ' + plan.openCount + ' Konzepte offen – Zeit wird knapp');
+        return;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 11. DRAG PHYSICS, WHEEL, KEYBOARD & DOUBLE-TAP "HÄ?"
+  // =========================================================================
+  function snapToIndex(targetIdx, animate) {
+    var maxIdx = Math.max(0, feedItems.length - 1);
+    var prevIndex = currentIndex;
+    currentIndex = Math.max(0, Math.min(maxIdx, targetIdx));
+    if (animate && currentIndex !== prevIndex) nudgeParticles(currentIndex > prevIndex ? 1 : -1);
+    readCurrentSlide();
+    var y = -currentIndex * getSlideHeight();
+    feedTrackEl.style.transition = (animate && !reducedMotion) ? 'transform 0.32s cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+    feedTrackEl.style.transform = 'translate3d(0, ' + y + 'px, 0)';
+    var curr = feedItems[currentIndex];
+    if (curr && curr.deckId) setBackgroundForDeck(getDeckById(curr.deckId));
+    syncActionRail();
+    updateProgressBar();
+  }
+
+  function updateProgressBar() {
+    if (feedItems.length === 0) { progressBarEl.style.width = '0%'; return; }
+    var pct;
+    if (currentMode === 'feed') {
+      // C1: Fortschritt bis zum nächsten Checkpoint
+      var curr = feedItems[currentIndex];
+      if (curr && curr.slide.type === 'feed_idle') pct = 100;
+      else {
+        var n = 0;
+        for (var i = currentIndex; i >= 0; i--) {
+          if (feedItems[i].slide.type === 'checkpoint') break;
+          n++;
+        }
+        pct = Math.min(100, (n / CHECKPOINT_EVERY) * 100);
+      }
+    } else {
+      pct = ((currentIndex + 1) / feedItems.length) * 100;
+    }
+    progressBarEl.style.width = pct + '%';
+  }
+
+  function shakeGateAndWarn(item) {
+    var slideEl = feedTrackEl.children[currentIndex];
+    if (slideEl && !reducedMotion) {
+      var target = slideEl.querySelector('.gate-controls') || slideEl.querySelector('.recall-answer-wrap') || slideEl.querySelector('.slide-inner');
+      if (target) {
+        target.classList.remove('animate-shake');
+        void target.offsetWidth;
+        target.classList.add('animate-shake');
+      }
+    }
+    if (item && SELF_RATED_TYPES[item.slide.type]) {
+      showToast(item.recallPhase === 'prompt' ? 'Erst aufdecken und bewerten' : 'Bitte erst ehrlich bewerten');
+    } else {
+      showToast('Erst beantworten – oder „Kein Plan“');
+    }
+  }
+
+  function tryStepSlide(dir) {
+    if (feedItems.length === 0) return;
+    if (dir > 0) {
+      var curr = feedItems[currentIndex];
+      if (isGateLockedForItem(curr)) {
+        shakeGateAndWarn(curr);
+        snapToIndex(currentIndex, true);
+        return;
+      }
+      if (currentIndex === feedItems.length - 1 && currentMode === 'feed' && feedSelector) {
+        ensureSessionFresh();
+        if (curr && curr.slide.type === 'feed_idle') {
+          resumeFeed(true);
+          return;
+        }
+        appendNextFromSelector();
+      }
+      snapToIndex(Math.min(feedItems.length - 1, currentIndex + 1), true);
+    } else if (dir < 0) {
+      snapToIndex(Math.max(0, currentIndex - 1), true);
+    }
+  }
+
+  function spawnHuhBurst(x, y) {
+    if (reducedMotion) return;
+    var div = document.createElement('div');
+    div.className = 'tap-huh-burst';
+    div.style.left = x + 'px';
+    div.style.top = y + 'px';
+    div.style.setProperty('--tilt', (Math.random() * 28 - 14).toFixed(1) + 'deg');
+    div.innerHTML =
+      '<svg width="86" height="86" viewBox="0 0 36 36" fill="none">' +
+        '<circle cx="18" cy="18" r="15.5" fill="#ff6b4a" stroke="#ff6b4a" stroke-width="2" />' +
+        '<path d="M14.3 14.2C14.3 12 16 10.5 18.2 10.5C20.4 10.5 22 11.9 22 13.8C22 15.3 21 16.3 19.6 17C18.5 17.6 18 18.2 18 19.4V20.1" stroke="#070912" stroke-width="2.6" stroke-linecap="round" />' +
+        '<circle cx="18" cy="24.5" r="1.65" fill="#070912" />' +
+      '</svg>';
+    document.body.appendChild(div);
+    setTimeout(function () { if (div.parentNode) div.parentNode.removeChild(div); }, 740);
+  }
+
+  function isContentItem(item) {
+    return Boolean(item && item.slide && !NON_CONTENT_TYPES[item.slide.type]);
+  }
+
+  function triggerDoubleTapHuh(x, y) {
+    var curr = feedItems[currentIndex];
+    if (!isContentItem(curr)) return;
+    spawnHuhBurst(x, y);
+    var st = ensureConceptState(store, curr.conceptId || curr.slide.conceptId);
+    st.huh = true;
+    if (currentMode === 'feed' && feedSelector) {
+      feedSelector.scheduleRetry(curr.conceptId || curr.slide.conceptId, curr.slide.id);
+    }
+    saveStore(store, STORE_KEY);
+    animateIconPop(railHuhSvg);
+    syncActionRail();
+    updateModeBadges();
+    showToast('Als „Hä?“ markiert – kommt später nochmal');
+  }
+
+  var DRAG_BLOCK_SELECTOR = 'input, textarea, select, .action-rail, .top-bar, .modal-overlay, .drawer-overlay';
+  var CONTROL_SELECTOR = 'button, a, .interactive-el';
+  var SWIPE_MAX_PX = 210;
+  var suppressClickUntil = 0;
+
+  function getScrollableInner(dir) {
+    var slideEl = feedTrackEl.children[currentIndex];
+    var inner = slideEl ? slideEl.querySelector('.slide-inner') : null;
+    if (!inner) return null;
+    var max = inner.scrollHeight - inner.clientHeight;
+    if (max <= 1) return null;
+    if (dir > 0 && inner.scrollTop >= max - 1) return null;
+    if (dir < 0 && inner.scrollTop <= 0) return null;
+    return inner;
+  }
+
+  /** B2: zeigt beim Wischen Richtung und ob die Schwelle für „sicher“ erreicht ist. */
+  function updateSwipeMeter(sectionEl, dx) {
+    var meter = sectionEl ? sectionEl.querySelector('.swipe-meter') : null;
+    if (!meter) return;
+    var abs = Math.min(SWIPE_MAX_PX, Math.abs(dx));
+    var dir = dx >= 0 ? 1 : -1;
+    var isBs = swipeDirIsBullshit(dir);
+    var label = isBs ? 'Bullshit' : 'Stimmt';
+    var txt = abs < SWIPE_COMMIT_PX ? label + ' …' : (abs < SWIPE_SURE_PX ? label + ' · unsicher' : label + ' · sicher');
+    meter.querySelector('.swipe-meter-label').textContent = txt;
+    var fill = meter.querySelector('.swipe-meter-fill');
+    var w = (abs / SWIPE_MAX_PX) * 50;
+    fill.style.width = w.toFixed(1) + '%';
+    fill.style.left = (dir > 0 ? 50 : 50 - w).toFixed(1) + '%';
+    meter.classList.toggle('is-bullshit', isBs);
+    meter.classList.toggle('is-true', !isBs);
+    meter.classList.toggle('is-sure', abs >= SWIPE_SURE_PX);
+  }
+
+  /** C4: Randleuchte passend zur Wischrichtung (rechts = Stimmt). */
+  function glowElForDir(dir) { return dir > 0 ? edgeGlowRightEl : edgeGlowLeftEl; }
+
+  // A swipe that started on a button must not also press it
+  feedViewportEl.addEventListener('click', function (e) {
+    if (Date.now() < suppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  var drag = { active: false, pointerId: null, startX: 0, startY: 0, lastX: 0, lastY: 0, startTime: 0, axis: null, moved: false };
+  var lastTapTime = 0, lastTapX = 0, lastTapY = 0;
+
+  // NEVER preventDefault on pointerdown!
+  feedViewportEl.addEventListener('pointerdown', function (e) {
+    if (isModalOpen || isCommentsOpen) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    if (feedItems.length === 0) return;
+    if (e.target && e.target.closest && e.target.closest(DRAG_BLOCK_SELECTOR)) return;
+    suppressClickUntil = 0;
+    drag.onControl = Boolean(e.target && e.target.closest && e.target.closest(CONTROL_SELECTOR));
+    drag.scroller = null;
+
+    drag.active = true;
+    drag.pointerId = e.pointerId;
+    drag.startX = drag.lastX = e.clientX;
+    drag.startY = drag.lastY = e.clientY;
+    drag.startTime = Date.now();
+    drag.axis = null;
+    drag.moved = false;
+  });
+
+  feedViewportEl.addEventListener('pointermove', function (e) {
+    if (!drag.active || e.pointerId !== drag.pointerId) return;
+    var dx = e.clientX - drag.startX;
+    var dy = e.clientY - drag.startY;
+    drag.lastX = e.clientX;
+    drag.lastY = e.clientY;
+
+    if (!drag.axis) {
+      if (Math.abs(dx) <= 8 && Math.abs(dy) <= 8) return;
+      drag.moved = true;
+      var curr = feedItems[currentIndex];
+      var allowHoriz = curr && curr.slide.type === 'swipe' && !curr.resolved;
+      drag.axis = (allowHoriz && Math.abs(dx) > Math.abs(dy) * 1.15) ? 'x' : 'y';
+      if (drag.axis === 'y') {
+        drag.scroller = getScrollableInner(dy < 0 ? 1 : -1);
+        if (drag.scroller) drag.scrollStart = drag.scroller.scrollTop;
+      }
+      try { feedViewportEl.setPointerCapture(e.pointerId); } catch (err) {}
+    }
+
+    if (drag.axis === 'y' && drag.scroller) {
+      drag.scroller.scrollTop = drag.scrollStart - dy;
+    } else if (drag.axis === 'y') {
+      var baseY = -currentIndex * getSlideHeight();
+      var currY = feedItems[currentIndex];
+      var effDy = dy;
+      var atBottomEnd = currentIndex >= feedItems.length - 1 && currentMode !== 'feed';
+      if (dy < 0 && (isGateLockedForItem(currY) || atBottomEnd)) {
+        effDy = Math.max(-72, dy * 0.2);
+      } else if (dy > 0 && currentIndex === 0) {
+        effDy = Math.min(72, dy * 0.2);
+      }
+      feedTrackEl.style.transition = 'none';
+      feedTrackEl.style.transform = 'translate3d(0, ' + (baseY + effDy) + 'px, 0)';
+    } else if (drag.axis === 'x') {
+      var slideEl = feedTrackEl.children[currentIndex];
+      var stage = slideEl ? slideEl.querySelector('.swipe-stage') : null;
+      var clamped = Math.max(-SWIPE_MAX_PX, Math.min(SWIPE_MAX_PX, dx));
+      if (stage) {
+        stage.classList.add('is-dragging');
+        stage.style.transform = reducedMotion
+          ? 'translate3d(' + (clamped * 0.35).toFixed(1) + 'px, 0, 0)'
+          : 'translate3d(' + clamped + 'px, 0, 0) rotate(' + (clamped * 0.03).toFixed(2) + 'deg)';
+      }
+      if (slideEl) {
+        slideEl.classList.add('is-swiping');
+        updateSwipeMeter(slideEl, clamped);
+      }
+      var intensity = Math.min(1, Math.abs(dx) / 130);
+      var on = glowElForDir(dx >= 0 ? 1 : -1);
+      var off = glowElForDir(dx >= 0 ? -1 : 1);
+      on.style.opacity = intensity.toFixed(2);
+      off.style.opacity = '0';
+    }
+  });
+
+  function finishDrag(e) {
+    if (!drag.active || (e.pointerId !== undefined && e.pointerId !== drag.pointerId)) return;
+    var dx = drag.lastX - drag.startX;
+    var dy = drag.lastY - drag.startY;
+    var dt = Math.max(1, Date.now() - drag.startTime);
+    var axis = drag.axis;
+    var moved = drag.moved;
+    var tapX = e.clientX || drag.startX;
+    var tapY = e.clientY || drag.startY;
+
+    drag.active = false;
+    drag.axis = null;
+    if (moved) suppressClickUntil = Date.now() + 350;
+    try {
+      if (feedViewportEl.hasPointerCapture(drag.pointerId)) feedViewportEl.releasePointerCapture(drag.pointerId);
+    } catch (err) {}
+    edgeGlowLeftEl.style.opacity = '0';
+    edgeGlowRightEl.style.opacity = '0';
+
+    if (!moved) {
+      if (drag.onControl) return;
+      var now = Date.now();
+      if (now - lastTapTime <= 340 && Math.hypot(tapX - lastTapX, tapY - lastTapY) <= 72) {
+        triggerDoubleTapHuh(tapX, tapY);
+      }
+      lastTapTime = now;
+      lastTapX = tapX;
+      lastTapY = tapY;
+      return;
+    }
+
+    if (axis === 'y' && drag.scroller) {
+      drag.scroller = null;
+      return;
+    }
+
+    if (axis === 'y') {
+      var thresh = Math.min(105, getSlideHeight() * 0.16);
+      var vel = dy / dt;
+      if (dy < -thresh || vel < -0.45) tryStepSlide(1);
+      else if (dy > thresh || vel > 0.45) tryStepSlide(-1);
+      else snapToIndex(currentIndex, true);
+    } else if (axis === 'x') {
+      var slideEl = feedTrackEl.children[currentIndex];
+      var stage = slideEl ? slideEl.querySelector('.swipe-stage') : null;
+      if (stage) {
+        stage.classList.remove('is-dragging');
+        stage.style.transform = '';
+      }
+      if (slideEl) slideEl.classList.remove('is-swiping');
+      var curr = feedItems[currentIndex];
+      var abs = Math.abs(dx);
+      var conf = swipeConfidence(abs);
+      if (curr && curr.slide.type === 'swipe' && !curr.resolved && conf) {
+        // B2: kurz = unsicher, lang = sicher; C4: Richtung aus SWIPE_MAP
+        handleSwipePick(curr, slideEl, swipeDirIsBullshit(dx > 0 ? 1 : -1), conf);
+      }
+    }
+  }
+
+  feedViewportEl.addEventListener('pointerup', finishDrag);
+  feedViewportEl.addEventListener('pointercancel', finishDrag);
+
+  var lastWheelAt = 0;
+  feedViewportEl.addEventListener('wheel', function (e) {
+    if (isModalOpen || isCommentsOpen) return;
+    e.preventDefault();
+    var scroller = getScrollableInner(e.deltaY > 0 ? 1 : -1);
+    if (scroller) {
+      scroller.scrollTop += e.deltaY;
+      lastWheelAt = Date.now();
+      return;
+    }
+    var now = Date.now();
+    if (now - lastWheelAt < 380 || Math.abs(e.deltaY) < 22) return;
+    lastWheelAt = now;
+    tryStepSlide(e.deltaY > 0 ? 1 : -1);
+  }, { passive: false });
+
+  window.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      if (isModalOpen) closeModal();
+      else if (isCommentsOpen) closeComments();
+      return;
+    }
+    if (isModalOpen || isCommentsOpen) return;
+    var tag = document.activeElement ? document.activeElement.tagName : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    var curr = feedItems[currentIndex];
+    var slideEl = feedTrackEl.children[currentIndex];
+    var isSelf = curr && curr.slide && SELF_RATED_TYPES[curr.slide.type];
+
+    if (e.key === 'ArrowDown' || e.key === 'PageDown') {
+      e.preventDefault();
+      tryStepSlide(1);
+    } else if (e.key === 'ArrowUp' || e.key === 'PageUp') {
+      e.preventDefault();
+      tryStepSlide(-1);
+    } else if ((e.key === ' ' || e.key === 'Enter') && isSelf && curr.recallPhase === 'prompt') {
+      e.preventDefault();
+      revealRecallItem(curr, slideEl);
+    } else if (keyToSwipeDir(e.key) !== 0 && curr && curr.slide.type === 'swipe' && !curr.resolved) {
+      // C4: Pfeiltasten nutzen dieselbe Zuordnung wie Wischen und Buttons
+      e.preventDefault();
+      handleSwipePick(curr, slideEl, swipeDirIsBullshit(keyToSwipeDir(e.key)), '');
+    } else if ((e.key === '1' || e.key === '2' || e.key === '3') && isSelf && curr.recallPhase === 'revealed') {
+      e.preventDefault();
+      var isExam = curr.slide.type === 'exam_task';
+      var rate = e.key === '1' ? 'correct' : (isExam ? (e.key === '2' ? 'partial' : 'wrong') : (e.key === '2' ? 'wrong' : null));
+      if (rate) handleRecallRating(curr, slideEl, rate);
+    }
+  });
+
+  window.addEventListener('resize', function () {
+    resizeBokeh();
+    syncSlideHeights();
+  });
+
+  // =========================================================================
+  // 12. ACTION RAIL, MODE TABS & COMMENTS DRAWER
+  // =========================================================================
+  function animateIconPop(el) {
+    if (reducedMotion) return;
+    el.classList.remove('animate-pop');
+    void el.offsetWidth;
+    el.classList.add('animate-pop');
+  }
+
+  function updateModeBadges() {
+    var huhCount = 0, savedCount = 0;
+    getFeedDecks().forEach(function (deck) {
+      for (var i = 0; i < deck.concepts.length; i++) {
+        var st = ensureConceptState(store, deck.concepts[i].id);
+        if (st.huh) huhCount++;
+        if (st.saved) savedCount++;
+      }
+    });
+    tabHuhBadgeEl.textContent = String(huhCount);
+    tabHuhBadgeEl.classList.toggle('is-visible', huhCount > 0);
+    tabSavedBadgeEl.textContent = String(savedCount);
+    tabSavedBadgeEl.classList.toggle('is-visible', savedCount > 0);
+  }
+
+  function getSlideCommentCount(slide) {
+    if (!slide || NON_CONTENT_TYPES[slide.type]) return 0;
+    var ai = Array.isArray(slide.comments) ? slide.comments.length : 0;
+    var usr = Array.isArray(store.userComments[slide.id]) ? store.userComments[slide.id].length : 0;
+    return ai + usr;
+  }
+
+  function syncActionRail() {
+    var curr = feedItems[currentIndex];
+    if (!isContentItem(curr)) {
+      actionRailEl.classList.add('is-hidden');
+      return;
+    }
+    actionRailEl.classList.remove('is-hidden');
+
+    var st = ensureConceptState(store, curr.conceptId || curr.slide.conceptId);
+    railHuhBtn.classList.toggle('is-huh-active', st.huh);
+    var huhCircle = railHuhSvg.querySelector('.huh-circle');
+    var huhQ = railHuhSvg.querySelector('.huh-q');
+    var huhDot = railHuhSvg.querySelector('.huh-dot');
+    huhCircle.setAttribute('fill', st.huh ? '#ff6b4a' : 'none');
+    huhCircle.setAttribute('stroke', st.huh ? '#ff6b4a' : '#ffffff');
+    huhQ.setAttribute('stroke', st.huh ? '#070912' : '#ffffff');
+    huhDot.setAttribute('fill', st.huh ? '#070912' : '#ffffff');
+
+    var locked = isCommentsLockedForItem(curr);
+    railCommentBtn.classList.toggle('is-locked', locked);
+    railCommentBtn.dataset.locked = locked ? 'true' : 'false';
+    railCommentBtn.setAttribute('aria-label', locked ? 'Kommentare gesperrt bis zur Antwort' : 'Kommentare öffnen');
+    railCommentCountEl.textContent = String(getSlideCommentCount(curr.slide));
+
+    railSaveBtn.classList.toggle('is-save-active', st.saved);
+    var savePath = railSaveSvg.querySelector('.save-path');
+    savePath.setAttribute('fill', st.saved ? '#facc15' : 'none');
+    savePath.setAttribute('stroke', st.saved ? '#facc15' : '#ffffff');
+    railSaveLabelEl.textContent = st.saved ? 'Gemerkt' : 'Merken';
+  }
+
+  railHuhBtn.addEventListener('click', function () {
+    var curr = feedItems[currentIndex];
+    if (!isContentItem(curr)) return;
+    var cid = curr.conceptId || curr.slide.conceptId;
+    var st = ensureConceptState(store, cid);
+    st.huh = !st.huh;
+    if (st.huh && currentMode === 'feed' && feedSelector) {
+      feedSelector.scheduleRetry(cid, curr.slide.id);
+    }
+    saveStore(store, STORE_KEY);
+    animateIconPop(railHuhSvg);
+    syncActionRail();
+    updateModeBadges();
+    if (st.huh) showToast('Als „Hä?“ markiert – kommt später nochmal');
+    else {
+      showToast('„Hä?“ entfernt');
+      if (currentMode === 'huh') buildFeed('huh', false);
+    }
+  });
+
+  railSaveBtn.addEventListener('click', function () {
+    var curr = feedItems[currentIndex];
+    if (!isContentItem(curr)) return;
+    var st = ensureConceptState(store, curr.conceptId || curr.slide.conceptId);
+    st.saved = !st.saved;
+    saveStore(store, STORE_KEY);
+    animateIconPop(railSaveSvg);
+    syncActionRail();
+    updateModeBadges();
+    if (st.saved) showToast('Konzept gemerkt');
+    else {
+      showToast('Aus Merken entfernt');
+      if (currentMode === 'saved') buildFeed('saved', false);
+    }
+  });
+
+  document.querySelectorAll('.mode-tab').forEach(function (tab) {
+    tab.addEventListener('click', function () { buildFeed(tab.dataset.mode, false); });
+  });
+
+  function renderComments() {
+    var curr = feedItems[currentIndex];
+    if (!curr || !curr.slide) return;
+    var slide = curr.slide;
+    var aiList = Array.isArray(slide.comments) ? slide.comments : [];
+    var userList = Array.isArray(store.userComments[slide.id]) ? store.userComments[slide.id] : [];
+    var total = aiList.length + userList.length;
+    commentsTitleEl.textContent = total + ' ' + (total === 1 ? 'Kommentar' : 'Kommentare');
+
+    if (total === 0) {
+      commentsListEl.innerHTML = '<p style="text-align:center;color:var(--text-dim);font-size:13px;padding:24px 0;">Noch keine Kommentare. Ergänze unten deine eigene Eselsbrücke.</p>';
+      return;
+    }
+
+    var html = '';
+    for (var i = 0; i < aiList.length; i++) {
+      var c = aiList[i];
+      var init = (c.author.replace(/^@/, '')[0] || 'K').toUpperCase();
+      html +=
+        '<div class="comment-row">' +
+          '<div class="comment-avatar">' + escapeHtml(init) + '</div>' +
+          '<div class="comment-content">' +
+            '<div class="comment-meta"><span class="comment-author">' + escapeHtml(c.author) + '</span></div>' +
+            '<p class="comment-text">' + escapeHtml(c.text) + '</p>' +
+          '</div>' +
+        '</div>';
+    }
+    for (var u = 0; u < userList.length; u++) {
+      var note = userList[u];
+      html +=
+        '<div class="comment-row">' +
+          '<div class="comment-avatar is-user">D</div>' +
+          '<div class="comment-content">' +
+            '<div class="comment-meta">' +
+              '<span class="comment-author">' + escapeHtml(note.author || '@du') + '</span>' +
+              '<button type="button" class="comment-del-btn" data-del-note="' + u + '">Löschen</button>' +
+            '</div>' +
+            '<p class="comment-text">' + escapeHtml(note.text) + '</p>' +
+          '</div>' +
+        '</div>';
+    }
+    commentsListEl.innerHTML = html;
+  }
+
+  commentsListEl.addEventListener('click', function (e) {
+    var delBtn = e.target.closest('[data-del-note]');
+    if (!delBtn) return;
+    var curr = feedItems[currentIndex];
+    if (!curr || !curr.slide) return;
+    var idx = Number(delBtn.dataset.delNote);
+    var list = store.userComments[curr.slide.id];
+    if (Array.isArray(list) && idx >= 0 && idx < list.length) {
+      list.splice(idx, 1);
+      if (list.length === 0) delete store.userComments[curr.slide.id];
+      saveStore(store, STORE_KEY);
+      renderComments();
+      syncActionRail();
+    }
+  });
+
+  function openCommentsForItem(item) {
+    if (!isContentItem(item)) return false;
+    if (isCommentsLockedForItem(item)) {
+      showToast(SELF_RATED_TYPES[item.slide.type] ? 'Erst aufdecken, dann Kommentare ansehen.' : 'Erst antworten, dann Kommentare ansehen.');
+      return false;
+    }
+    isCommentsOpen = true;
+    renderComments();
+    commentsOverlayEl.classList.remove('is-hidden');
+    return true;
+  }
+
+  function closeComments() {
+    isCommentsOpen = false;
+    commentsOverlayEl.classList.add('is-hidden');
+    commentInputEl.blur();
+  }
+
+  railCommentBtn.addEventListener('click', function () { openCommentsForItem(feedItems[currentIndex]); });
+  closeCommentsBtn.addEventListener('click', closeComments);
+  commentsOverlayEl.addEventListener('click', function (e) { if (e.target === commentsOverlayEl) closeComments(); });
+
+  var drawerStartY = null;
+  drawerHandleEl.addEventListener('pointerdown', function (e) { drawerStartY = e.clientY; });
+  drawerHandleEl.addEventListener('pointerup', function (e) {
+    if (drawerStartY !== null && e.clientY - drawerStartY > 44) closeComments();
+    drawerStartY = null;
+  });
+
+  commentFormEl.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var curr = feedItems[currentIndex];
+    if (!curr || !curr.slide) return;
+    var text = commentInputEl.value.trim();
+    if (!text) return;
+    if (!Array.isArray(store.userComments[curr.slide.id])) store.userComments[curr.slide.id] = [];
+    store.userComments[curr.slide.id].push({ id: generateUUID(), author: '@du', text: text, createdAt: Date.now() });
+    saveStore(store, STORE_KEY);
+    commentInputEl.value = '';
+    renderComments();
+    syncActionRail();
+    commentsListEl.scrollTop = commentsListEl.scrollHeight;
+  });
+
+  // =========================================================================
+  // 13. MODAL: MEINE DECKS (B5, B7, B9, C1, C2), STOFF LADEN (A3) & TESTS
+  // =========================================================================
+  function setModalTab(tabName) {
+    document.querySelectorAll('.modal-tab-btn').forEach(function (b) {
+      b.classList.toggle('is-active', b.dataset.modalTab === tabName);
+    });
+    document.getElementById('panelDecks').classList.toggle('is-active', tabName === 'decks');
+    document.getElementById('panelImport').classList.toggle('is-active', tabName === 'import');
+    document.getElementById('panelTests').classList.toggle('is-active', tabName === 'tests');
+    if (tabName === 'decks') { renderDecksList(); renderDeckDetail(); renderInspector(); renderSettings(); }
+    else if (tabName === 'import') { refreshImportUI(); }
+  }
+
+  function openModal(tabName) {
+    if (isCommentsOpen) closeComments();
+    isModalOpen = true;
+    pendingDeleteDeckId = null;
+    setModalTab(tabName || 'decks');
+    modalOverlayEl.classList.remove('is-hidden');
+  }
+
+  function closeModal() {
+    isModalOpen = false;
+    pendingDeleteDeckId = null;
+    modalOverlayEl.classList.add('is-hidden');
+    if (feedDirty) {
+      buildFeed('feed', false);
+    }
+  }
+
+  function formatDueDate(state, now) {
+    if (!state || state.stage === 0 || state.dueAt === null) return 'Sofort verfügbar';
+    if (state.pendingNextSession) return 'Nächste Sitzung fällig';
+    var diff = state.dueAt - now;
+    if (diff <= 0) return 'Jetzt fällig';
+    var hours = Math.ceil(diff / 3600000);
+    if (hours < 24) return 'in ' + hours + ' Std.';
+    var days = Math.round(diff / DAY_MS);
+    var d = new Date(state.dueAt);
+    var dateStr = ('0' + d.getDate()).slice(-2) + '.' + ('0' + (d.getMonth() + 1)).slice(-2) + '.';
+    return (days <= 1 ? 'in 1 Tag' : 'in ' + days + ' Tagen') + ' (' + dateStr + ')';
+  }
+
+  /** B7: Übersicht nie gesehen / wacklig / im Aufbau / sitzt. */
+  function progressStackHtml(prog) {
+    var total = Math.max(1, prog.total);
+    function seg(n, cls) { return n > 0 ? '<span class="' + cls + '" style="width:' + (n / total * 100).toFixed(2) + '%"></span>' : ''; }
+    return '<div class="progress-stack" role="img" aria-label="' + prog.solid + ' sitzen, ' + prog.building + ' im Aufbau, ' + prog.shaky + ' wacklig, ' + prog.never + ' nie gesehen">' +
+      seg(prog.solid, 'seg-3') + seg(prog.building, 'seg-2') + seg(prog.shaky, 'seg-1') + seg(prog.never, 'seg-0') +
+    '</div>';
+  }
+
+  function progressLegendHtml(prog) {
+    function item(cls, n, label) { return '<span><span class="legend-dot ' + cls + '"></span>' + n + ' ' + label + '</span>'; }
+    return '<div class="progress-legend">' +
+      item('seg-0', prog.never, 'nie gesehen') + item('seg-1', prog.shaky, 'wacklig') +
+      item('seg-2', prog.building, 'im Aufbau') + item('seg-3', prog.solid, 'sitzt') +
+    '</div>';
+  }
+
+  function renderDecksList() {
+    var feedCount = store.decks.filter(function (d) { return d.inFeed; }).length;
+    decksListEl.innerHTML = store.decks.map(function (deck) {
+      var isActive = deck.id === store.activeDeckId;
+      var isConfirm = pendingDeleteDeckId === deck.id;
+      var prog = computeDeckProgress(deck, store);
+      return (
+        '<div class="deck-row ' + (isActive ? 'is-active' : '') + '">' +
+          '<button type="button" class="deck-select-btn" data-select-deck="' + escapeHtml(deck.id) + '">' +
+            '<div class="deck-title-line">' +
+              '<span class="deck-title-text">' + escapeHtml(deck.title) + '</span>' +
+            '</div>' +
+            '<div class="deck-meta">' +
+              '<span>' + deck.concepts.length + ' Konzepte</span><span>·</span>' +
+              '<span>' + prog.solid + ' sitzen</span>' +
+              (deck.examDate ? '<span>·</span><span>Prüfung ' + escapeHtml(formatExamDate(deck.examDate)) + '</span>' : '') +
+            '</div>' +
+            progressStackHtml(prog) +
+          '</button>' +
+          '<button type="button" class="feed-toggle ' + (deck.inFeed ? 'is-on' : '') + '" data-feed-toggle="' + escapeHtml(deck.id) + '" aria-pressed="' + (deck.inFeed ? 'true' : 'false') + '"' +
+            (deck.inFeed && feedCount <= 1 ? ' title="Mindestens ein Deck bleibt im Feed"' : '') + '>' +
+            (deck.inFeed ? 'Im Feed' : 'Pausiert') +
+          '</button>' +
+          '<button type="button" class="deck-del-btn ' + (isConfirm ? 'is-confirm' : '') + '" data-delete-deck="' + escapeHtml(deck.id) + '">' +
+            (isConfirm ? 'Wirklich?' : 'Löschen') +
+          '</button>' +
+        '</div>'
+      );
+    }).join('');
+  }
+
+  function formatExamDate(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+    return m ? m[3] + '.' + m[2] + '.' + m[1] : '';
+  }
+
+  /** B9: Abrufquote je Woche mit Fallzahl. */
+  function recallRateHtml(deck) {
+    var rate = computeRecallRate(deck, store);
+    function cell(b) { return b.n === 0 ? '–' : b.correct + '/' + b.n + ' · ' + Math.round(b.correct / b.n * 100) + ' %'; }
+    if (rate.weeks.length === 0) {
+      return '<p class="plan-note">Noch keine Daten. Gezählt wird die erste Antwort auf ein Konzept, das du mindestens 2 Tage nicht gesehen hast.</p>';
+    }
+    return '<table class="rate-table"><thead><tr><th>Woche</th><th>Freier Abruf</th><th>Auswahl</th></tr></thead><tbody>' +
+      rate.weeks.slice(-6).reverse().map(function (w) {
+        return '<tr><td>' + escapeHtml(w.label) + '</td><td>' + cell(w.free) + '</td><td>' + cell(w.choice) + '</td></tr>';
+      }).join('') +
+      '</tbody></table>' +
+      '<p class="plan-note">Freier Abruf ist selbst bewertet, Auswahl (Bullshit-Check, Quick-Choice, Fehler-Scan) automatisch.</p>';
+  }
+
+  function renderDeckDetail() {
+    var deck = getActiveDeck();
+    if (!deck) { deckDetailEl.innerHTML = ''; return; }
+    var prog = computeDeckProgress(deck, store);
+    var plan = computeExamPlan(deck, store, Date.now());
+    deckDetailEl.innerHTML =
+      '<span class="panel-section-title">' + escapeHtml(deck.title) + '</span>' +
+      progressStackHtml(prog) + progressLegendHtml(prog) +
+      '<span class="field-label" style="margin-top:6px;">Prüfungsdatum (optional)</span>' +
+      '<div class="exam-row">' +
+        '<input id="examDateInput" class="field-input" type="date" value="' + escapeHtml(deck.examDate || '') + '" />' +
+        (deck.examDate ? '<button type="button" id="examDateClearBtn" class="ui-btn ui-btn-secondary" style="padding:8px 10px;">Entfernen</button>' : '') +
+      '</div>' +
+      (plan ? '<p class="plan-note ' + (plan.tooTight ? 'is-tight' : '') + '">' + escapeHtml(describeExamPlan(plan)) + '</p>'
+            : '<p class="plan-note">Mit Datum verteilt BrainFeed neue Konzepte über die Tage bis zur Prüfung und legt keine Wiederholung dahinter.</p>') +
+      '<span class="field-label" style="margin-top:6px;">Abrufquote</span>' +
+      recallRateHtml(deck);
+  }
+
+  deckDetailEl.addEventListener('change', function (e) {
+    if (e.target && e.target.id === 'examDateInput') {
+      var deck = getActiveDeck();
+      if (!deck) return;
+      var v = e.target.value;
+      deck.examDate = /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null;
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      renderDeckDetail();
+      renderDecksList();
+    }
+  });
+  deckDetailEl.addEventListener('click', function (e) {
+    if (e.target && e.target.id === 'examDateClearBtn') {
+      var deck = getActiveDeck();
+      if (!deck) return;
+      deck.examDate = null;
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      renderDeckDetail();
+      renderDecksList();
+    }
+  });
+
+  decksListEl.addEventListener('click', function (e) {
+    var feedBtn = e.target.closest('[data-feed-toggle]');
+    if (feedBtn) {
+      var fd = getDeckById(feedBtn.dataset.feedToggle);
+      if (!fd) return;
+      var onCount = store.decks.filter(function (d) { return d.inFeed; }).length;
+      if (fd.inFeed && onCount <= 1) { showToast('Mindestens ein Deck bleibt im Feed'); return; }
+      fd.inFeed = !fd.inFeed;
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      renderDecksList();
+      return;
+    }
+    var delBtn = e.target.closest('[data-delete-deck]');
+    if (delBtn) {
+      var id = delBtn.dataset.deleteDeck;
+      if (pendingDeleteDeckId !== id) {
+        pendingDeleteDeckId = id;
+        clearTimeout(pendingDeleteTimer);
+        pendingDeleteTimer = setTimeout(function () { pendingDeleteDeckId = null; renderDecksList(); }, 3500);
+        renderDecksList();
+        return;
+      }
+      clearTimeout(pendingDeleteTimer);
+      pendingDeleteDeckId = null;
+      deleteDeckFromStore(store, id);
+      if (store.decks.length === 0) importDeckIntoStore(store, createDemoDeckSource(), { activate: true });
+      if (!store.decks.some(function (d) { return d.inFeed; })) {
+        var a = getActiveDeck();
+        if (a) a.inFeed = true;
+      }
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      renderDecksList();
+      renderDeckDetail();
+      renderInspector();
+      showToast('Deck gelöscht');
+      return;
+    }
+    var selBtn = e.target.closest('[data-select-deck]');
+    if (selBtn) {
+      store.activeDeckId = selBtn.dataset.selectDeck;
+      saveStore(store, STORE_KEY);
+      renderDecksList();
+      renderDeckDetail();
+      renderInspector();
+    }
+  });
+
+  function renderInspector() {
+    var deck = getActiveDeck();
+    if (!deck || !deck.concepts) {
+      inspectorSummaryEl.textContent = '0/0 sitzt';
+      inspectorListEl.innerHTML = '';
+      return;
+    }
+    var now = Date.now(), sitting = 0;
+    inspectorListEl.innerHTML = deck.concepts.map(function (c) {
+      var st = ensureConceptState(store, c.id);
+      if (st.stage === 3) sitting++;
+      var meta = STAGE_LABELS[st.stage] || STAGE_LABELS[0];
+      var attempts = countConceptAttempts(store, c.id);
+      var defTag = st.pendingNextSession ? '<span class="pill-mini pill-deferred" style="margin-right:4px;">Verschoben</span>' : '';
+      return (
+        '<div class="inspector-row">' +
+          '<div style="min-width:0;flex:1;">' +
+            '<div class="inspector-name">' + escapeHtml(c.title) + '</div>' +
+            '<div class="inspector-sub">' + attempts + ' ' + (attempts === 1 ? 'Versuch' : 'Versuche') + ' · ' + escapeHtml(formatDueDate(st, now)) + (c.sourceRef ? ' · ' + escapeHtml(c.sourceRef) : '') + '</div>' +
+          '</div>' +
+          '<div style="display:flex;align-items:center;gap:4px;">' + defTag + '<span class="pill-mini ' + meta.cls + '">' + escapeHtml(meta.label) + '</span></div>' +
+        '</div>'
+      );
+    }).join('');
+    inspectorSummaryEl.textContent = sitting + '/' + deck.concepts.length + ' sitzt';
+    inspectorListEl.classList.toggle('is-collapsed', !inspectorExpanded);
+  }
+
+  // --- C2: Signale ---
+  function renderSettings() {
+    soundToggleBtn.setAttribute('aria-checked', settings.sound ? 'true' : 'false');
+    vibrationToggleBtn.setAttribute('aria-checked', (settings.vibration && vibrationSupported) ? 'true' : 'false');
+    vibrationToggleBtn.disabled = !vibrationSupported;
+    vibrationLabelEl.textContent = vibrationSupported ? 'Vibration' : 'Vibration (von diesem Browser nicht unterstützt)';
+    readingToggleBtn.setAttribute('aria-checked', settings.reading ? 'true' : 'false');
+    readingSpeedInputEl.value = String(Math.max(0, READING_SPEEDS.indexOf(settings.readingSpeed)));
+    readingSpeedLabelEl.textContent = readingSpeedLabel(settings.readingSpeed);
+    readingSpeedRowEl.classList.toggle('is-off', !settings.reading);
+    readingSpeedInputEl.disabled = !settings.reading;
+  }
+
+  var PREVIEW_TEXT = 'So schnell wandert die Markierung durch deinen Text.';
+  /** Spielt das gewählte Tempo einmal am Beispielsatz vor. */
+  function playReadingPreview() {
+    readingPreviewEl.textContent = PREVIEW_TEXT;
+    delete readingPreviewEl.dataset.rwReady;
+    if (!readingEnabled()) return;
+    startReading(readingSpeedRowEl, '.reading-preview', 0);
+  }
+
+  readingSpeedInputEl.addEventListener('input', function () {
+    var i = Math.max(0, Math.min(READING_SPEEDS.length - 1, Number(readingSpeedInputEl.value) || 0));
+    settings.readingSpeed = READING_SPEEDS[i];
+    saveSettings();
+    readingSpeedLabelEl.textContent = readingSpeedLabel(settings.readingSpeed);
+  });
+  readingSpeedInputEl.addEventListener('change', playReadingPreview);
+  readingToggleBtn.addEventListener('click', function () {
+    settings.reading = !settings.reading;
+    saveSettings();
+    renderSettings();
+    if (!settings.reading) {
+      finishReading();
+      var waiting = feedTrackEl.querySelectorAll('.rw-wait, .rw-now');
+      for (var i = 0; i < waiting.length; i++) waiting[i].classList.remove('rw-wait', 'rw-now');
+    }
+  });
+  soundToggleBtn.addEventListener('click', function () {
+    settings.sound = !settings.sound;
+    saveSettings();
+    renderSettings();
+    if (settings.sound) Signals.play('correct', { sound: true, vibration: false });
+  });
+  vibrationToggleBtn.addEventListener('click', function () {
+    if (!vibrationSupported) return;
+    settings.vibration = !settings.vibration;
+    saveSettings();
+    renderSettings();
+    if (settings.vibration) Signals.play('correct', { sound: false, vibration: true });
+  });
+
+  // --- A3 IMPORT UI ---
+  promptPreviewEl.textContent = IMPORT_PROMPT;
+
+  function refreshImportUI() {
+    var prev = targetDeckSelectEl.value || '__NEW__';
+    var opts = '<option value="__NEW__">Neues Deck erstellen</option>';
+    for (var i = 0; i < store.decks.length; i++) {
+      opts += '<option value="' + escapeHtml(store.decks[i].id) + '">An bestehendes Deck anhängen: ' + escapeHtml(store.decks[i].title) + '</option>';
+    }
+    targetDeckSelectEl.innerHTML = opts;
+    if (prev === '__NEW__' || store.decks.some(function (d) { return d.id === prev; })) targetDeckSelectEl.value = prev;
+    newDeckTitleWrapEl.style.display = targetDeckSelectEl.value === '__NEW__' ? 'flex' : 'none';
+    promptPreviewEl.textContent = IMPORT_PROMPT;
+  }
+
+  copyPromptBtn.addEventListener('click', function () { copyToClipboard(IMPORT_PROMPT); showToast('Prompt kopiert – häng dein PDF an'); });
+  loadStep2ExampleBtn.addEventListener('click', function () { step2InputEl.value = STEP2_EXAMPLE; step2ErrorBoxEl.classList.remove('is-visible'); });
+  targetDeckSelectEl.addEventListener('change', function () { newDeckTitleWrapEl.style.display = targetDeckSelectEl.value === '__NEW__' ? 'flex' : 'none'; });
+  copyFixPromptBtn.addEventListener('click', function () {
+    if (lastStep2Errors.length === 0) return;
+    copyToClipboard('Korrigiere bitte exakt folgende Fehler in deinem JSON und gib nur das korrigierte JSON zurueck:\n- ' + lastStep2Errors.join('\n- '));
+    showToast('Korrektur-Prompt kopiert');
+  });
+
+  importSlidesBtn.addEventListener('click', function () {
+    step2ErrorBoxEl.classList.remove('is-visible');
+    copyFixPromptBtn.style.display = '';
+    lastStep2Errors = [];
+    var appendId = targetDeckSelectEl.value !== '__NEW__' ? targetDeckSelectEl.value : null;
+    step2ErrorBoxEl.classList.remove('is-info');
+    var val = ImportValidator.validateFullImport(step2InputEl.value);
+    if (!val.ok) {
+      lastStep2Errors = val.errors.slice();
+      step2ErrorTitleEl.textContent = 'Import abgelehnt (' + val.errors.length + ' Fehler):';
+      step2ErrorListEl.innerHTML = val.errors.map(function (e) { return '<li>' + escapeHtml(e) + '</li>'; }).join('');
+      step2ErrorBoxEl.classList.add('is-visible');
+      return;
+    }
+    if (reviewedImportText !== step2InputEl.value) {
+      reviewedImportText = step2InputEl.value;
+      step2ErrorTitleEl.textContent = val.conceptList.length + (val.conceptList.length === 1 ? ' Konzept' : ' Konzepte') + ' gefunden. Fehlt etwas aus dem Skript? Sonst nochmal tippen.';
+      step2ErrorListEl.innerHTML = val.conceptList.map(function (c) {
+        return '<li>' + escapeHtml(c.title + ' (' + c.sourceRef + ')') + '</li>';
+      }).join('') + (val.remaining ? '<li><strong>Noch offen: ' + escapeHtml(val.remaining) + '</strong></li>' : '');
+      copyFixPromptBtn.style.display = 'none';
+      step2ErrorBoxEl.classList.add('is-visible', 'is-info');
+      step2ErrorBoxEl.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    reviewedImportText = null;
+    var res = importDeckIntoStore(store, val.parsed, {
+      titleOverride: appendId ? '' : newDeckTitleInputEl.value.trim(),
+      appendToDeckId: appendId,
+      activate: true
+    });
+    saveStore(store, STORE_KEY);
+    step2InputEl.value = '';
+    newDeckTitleInputEl.value = '';
+    feedDirty = true;
+    closeModal();
+    showToast(res.appended
+      ? (res.addedConcepts.length + ' Konzepte angehängt')
+      : ('Deck „' + res.deck.title + '“ importiert und im Feed'));
+  });
+
+  deckPillBtn.addEventListener('click', function () { openModal('decks'); });
+  openStoffBtn.addEventListener('click', function () { openModal('decks'); });
+  closeModalBtn.addEventListener('click', closeModal);
+  modalOverlayEl.addEventListener('click', function (e) { if (e.target === modalOverlayEl) closeModal(); });
+  document.querySelectorAll('.modal-tab-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () { setModalTab(btn.dataset.modalTab); });
+  });
+  addDemoBtn.addEventListener('click', function () {
+    importDeckIntoStore(store, createDemoDeckSource(), { activate: true });
+    saveStore(store, STORE_KEY);
+    feedDirty = true;
+    renderDecksList();
+    renderDeckDetail();
+    renderInspector();
+    showToast('Neues Demo-Deck angelegt und im Feed');
+  });
+  goToImportBtn.addEventListener('click', function () { setModalTab('import'); });
+  inspectorToggleBtn.addEventListener('click', function () {
+    inspectorExpanded = !inspectorExpanded;
+    inspectorListEl.classList.toggle('is-collapsed', !inspectorExpanded);
+  });
+
+  // =========================================================================
+  // 14. ISOLATED SELF-TEST SUITES (A1–A5, B1–B9, C1–C4)
+  // =========================================================================
+  function renderTestResult(el, title, checks) {
+    var passed = checks.filter(function (c) { return c.ok; }).length;
+    var allOk = passed === checks.length;
+    el.classList.add('is-visible');
+    el.innerHTML =
+      '<div class="test-summary">' +
+        '<span class="' + (allOk ? 'test-badge-ok' : 'test-badge-fail') + '">' + escapeHtml(title + (allOk ? ' bestanden' : ' fehlgeschlagen')) + '</span>' +
+        '<span style="color:var(--text-dim);">' + passed + '/' + checks.length + '</span>' +
+      '</div>' +
+      checks.map(function (c) {
+        return (
+          '<div class="test-item">' +
+            '<span class="' + (c.ok ? 'test-badge-ok' : 'test-badge-fail') + '">' + (c.ok ? '✓' : '✕') + '</span>' +
+            '<span style="color:' + (c.ok ? 'rgba(248,250,252,0.88)' : '#fecdd3') + ';">' + escapeHtml(c.label) + '</span>' +
+          '</div>'
+        );
+      }).join('');
+  }
+
+  function runA1Tests() {
+    var checks = [];
+    try {
+      var ts = createEmptyStore();
+      var src = { title: 'Identisch', concepts: [{ id: 'c1', title: 'K1', slides: [{ id: 's1', type: 'info', text: 'Fakt' }] }] };
+      var impA = importDeckIntoStore(ts, src, { titleOverride: 'Deck A', activate: true });
+      var impB = importDeckIntoStore(ts, src, { titleOverride: 'Deck B', activate: false });
+      var cA = impA.deck.concepts[0], sA = cA.slides[0];
+      var cB = impB.deck.concepts[0], sB = cB.slides[0];
+
+      checks.push({ ok: impA.deck.id !== impB.deck.id && cA.id !== cB.id && sA.id !== sB.id, label: '1. UUID-Isolation bei identischen Quell-IDs (c1/s1)' });
+      ensureConceptState(ts, cA.id).huh = true;
+      ensureConceptState(ts, cA.id).saved = true;
+      checks.push({ ok: ts.conceptStates[cA.id].huh && !ensureConceptState(ts, cB.id).huh && !ensureConceptState(ts, cB.id).saved, label: '2. Getrennte huh & saved States zwischen Decks' });
+      ts.userComments[sA.id] = [{ id: generateUUID(), author: '@du', text: 'Nur A', createdAt: Date.now() }];
+      checks.push({ ok: Boolean(ts.userComments[sA.id]) && !ts.userComments[sB.id], label: '3. Getrennte userComments zwischen Decks' });
+      checks.push({ ok: ts.decks.length === 2, label: '4. Multi-Deck-Import überschreibt bestehende Decks nicht' });
+      saveStore(ts, TEST_TMP_KEY);
+      var re = loadStore(TEST_TMP_KEY);
+      checks.push({ ok: Boolean(re) && re.decks.length === 2 && re.conceptStates[cA.id].huh && !re.conceptStates[cB.id].huh, label: '5. localStorage-Roundtrip erhält Decks, States & Notizen' });
+
+      // 6. Legacy-Migration (isolated mock storage)
+      var mockMap = {};
+      var mockStg = {
+        getItem: function (k) { return Object.prototype.hasOwnProperty.call(mockMap, k) ? mockMap[k] : null; },
+        setItem: function (k, v) { mockMap[k] = String(v); },
+        removeItem: function (k) { delete mockMap[k]; }
+      };
+      mockStg.setItem('brainfeed_deck', JSON.stringify([{ id: 'old_s1', type: 'info', text: 'Alt-Slide' }]));
+      mockStg.setItem('brainfeed_huh', JSON.stringify(['old_s1']));
+      mockStg.setItem('brainfeed_saved', JSON.stringify({ old_s1: true }));
+      mockStg.setItem('brainfeed_comments', JSON.stringify({ old_s1: [{ author: '@du', text: 'Alte Notiz' }] }));
+      var mig = migrateLegacyStorage(mockStg);
+      var migSlide = mig.migrated && mig.store.decks[0].concepts[0].slides[0];
+      var migState = migSlide && mig.store.conceptStates[migSlide.conceptId];
+      var migNotes = migSlide && mig.store.userComments[migSlide.id];
+      var migOk = Boolean(mig.migrated && migSlide && migSlide.id !== 'old_s1' && migState.huh && migState.saved && migNotes && migNotes[0].text === 'Alte Notiz' && mockMap[STORE_KEY]);
+      checks.push({ ok: migOk, label: '6. Legacy-Migration (brainfeed_deck/huh/saved/comments) in v2 mit frischen UUIDs' });
+
+      mockStg.setItem(LEGACY_V3_KEY, JSON.stringify({ deck: [{ id: 'd1', type: 'info', text: 'Alt' }], huhIds: { d1: true }, savedIds: {}, userComments: { d1: [{ author: '@du', text: 'Notiz v3' }] } }));
+      var v3 = createEmptyStore();
+      var v3Deck = importLegacyV3(v3, mockStg, true);
+      var v3Slide = v3Deck && v3Deck.concepts[0].slides[0];
+      var v3Again = importLegacyV3(v3, mockStg, true);
+      checks.push({ ok: Boolean(v3Slide && v3.conceptStates[v3Slide.conceptId].huh && v3.userComments[v3Slide.id][0].text === 'Notiz v3' && v3Again === null && v3.decks.length === 1), label: '7. Übernahme von brainfeed_v3_state, genau einmal' });
+    } catch (err) {
+      checks.push({ ok: false, label: 'Fehler: ' + err.message });
+    } finally {
+      SafeStorage.removeItem(TEST_TMP_KEY);
+    }
+    renderTestResult(resA1El, 'A1-Test', checks);
+  }
+
+  function runA2Tests() {
+    var checks = [], T0 = Date.UTC(2026, 10, 30, 10, 0, 0), H = 3600000;
+    try {
+      var s0 = normalizeConceptState('c1', null);
+      var r1c = applyAttempt(s0, { type: 'swipe', result: 'correct' }, T0, 's1');
+      checks.push({ ok: r1c.stage === 1 && r1c.dueAt === T0 + DAY_MS, label: '1. Stufe 0 → 1 bei correct (+1 Tag)' });
+      var r1w = applyAttempt(s0, { type: 'swipe', result: 'wrong' }, T0, 's1');
+      var r1u = applyAttempt(s0, { type: 'swipe', result: 'unknown' }, T0, 's1');
+      checks.push({ ok: r1w.stage === 1 && r1u.stage === 1, label: '2. Stufe 0 → 1 bei wrong & unknown (+1 Tag)' });
+      var rSame = applyAttempt(r1c, { type: 'swipe', result: 'correct' }, T0 + 25 * H, 's1');
+      checks.push({ ok: rSame.stage === 1, label: '3. Sitzungsschutz: gleiche Sitzung hebt Stufe nicht an' });
+      var rEarly = applyAttempt(r1c, { type: 'swipe', result: 'correct' }, T0 + 23 * H, 's2');
+      checks.push({ ok: rEarly.stage === 1, label: '4. Stufe 1 → 2 blockiert bei < 1 Tag' });
+      var t1 = T0 + 24 * H;
+      var r2 = applyAttempt(r1c, { type: 'swipe', result: 'correct' }, t1, 's2');
+      checks.push({ ok: r2.stage === 2 && r2.dueAt === t1 + 3 * DAY_MS, label: '5. Stufe 1 → 2 nach >= 1 Tag & neuer Sitzung (+3 Tage)' });
+      var t3 = t1 + 48 * H;
+      var r2non = applyAttempt(r2, { type: 'swipe', result: 'correct' }, t3, 's3');
+      checks.push({ ok: r2non.stage === 2 && r2non.dueAt === t3 + 3 * DAY_MS, label: '6. Non-recall auf Stufe 2 bleibt Stufe 2 (+3 Tage)' });
+      var r2early = applyAttempt(r2, { type: 'recall', result: 'correct' }, t1 + 47 * H, 's4');
+      checks.push({ ok: r2early.stage === 2, label: '7. Stufe 2 → 3 blockiert bei < 2 Tagen trotz recall' });
+      var r3 = applyAttempt(r2, { type: 'recall', result: 'correct' }, t3, 's5');
+      checks.push({ ok: r3.stage === 3 && r3.dueAt === t3 + 7 * DAY_MS, label: '8. Stufe 2 → 3 mit recall ab 2 Tagen (+7 Tage)' });
+      var t10 = t3 + 7 * DAY_MS;
+      var r3hold = applyAttempt(r3, { type: 'recall', result: 'correct' }, t10, 's6');
+      var rDrop = applyAttempt(r3hold, { type: 'swipe', result: 'wrong' }, t10 + DAY_MS, 's7');
+      checks.push({ ok: r3hold.stage === 3 && r3hold.dueAt === t10 + 7 * DAY_MS && rDrop.stage === 1, label: '9. Stufe 3 bleibt 3 (+7d); wrong/unknown setzt auf Stufe 1' });
+
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, createDemoDeckSource(), { activate: true });
+      recordAttemptInStore(ts, { conceptId: imp.deck.concepts[0].id, slideId: imp.deck.concepts[0].slides[0].id, type: 'swipe', result: 'correct', now: T0, sessionId: 'p1' });
+      saveStore(ts, TEST_TMP_KEY);
+      var re = loadStore(TEST_TMP_KEY);
+      checks.push({ ok: Boolean(re) && re.conceptStates[imp.deck.concepts[0].id].stage === 1 && re.attempts.length === 1, label: '10. Persistenz-Roundtrip für ConceptState & Attempts' });
+
+      // 11. Stage 3 Cooldown (< 1 day with new sessionId does NOT extend dueAt)
+      var r3Cool = applyAttempt(r3, { type: 'recall', result: 'correct' }, t3 + 2 * H, 's_tab_switch');
+      checks.push({ ok: r3Cool.stage === 3 && r3Cool.dueAt === r3.dueAt, label: '11. Stufe-3-Cooldown: < 1 Tag verlängert dueAt trotz neuer Sitzung nicht' });
+    } catch (err) {
+      checks.push({ ok: false, label: 'Fehler: ' + err.message });
+    } finally {
+      SafeStorage.removeItem(TEST_TMP_KEY);
+    }
+    renderTestResult(resA2El, 'A2-Test', checks);
+  }
+
+  function runA3Tests() {
+    var checks = [];
+    try {
+      var vList = ImportValidator.validateConceptList(STEP1_EXAMPLE);
+      checks.push({ ok: vList.ok && vList.concepts.length === 2, label: '1. Konzeptliste aus Schritt 1 wird sauber geparst' });
+      var noRef = ImportValidator.validateConceptList(JSON.stringify([{ id: 'c1', title: 'Ohne Quelle' }]));
+      checks.push({ ok: !noRef.ok, label: '2. Konzeptliste ohne Skriptstelle (sourceRef) wird abgelehnt' });
+      var vCov = ImportValidator.validateSlideImport(STEP2_EXAMPLE, { expectedConcepts: [{ id: 'c1', title: 'A' }, { id: 'c99', title: 'Fehlend' }] });
+      checks.push({ ok: !vCov.ok, label: '3. Fehlendes Konzept aus Schritt 1 wird abgelehnt' });
+      var tooFew = JSON.parse(STEP2_EXAMPLE);
+      tooFew.concepts[0].slides = tooFew.concepts[0].slides.slice(0, 2);
+      checks.push({ ok: !ImportValidator.validateSlideImport(JSON.stringify(tooFew)).ok, label: '4. Konzept mit < 3 Varianten wird abgelehnt' });
+      var noInfo = JSON.parse(STEP2_EXAMPLE);
+      noInfo.concepts[0].slides[0] = { id: 'x_info', type: 'swipe', text: 'Kein Info', is_bullshit: false, fix: 'ok' };
+      checks.push({ ok: !ImportValidator.validateSlideImport(JSON.stringify(noInfo)).ok, label: '5. Konzept ohne Erklärungs-Slide (info) wird abgelehnt' });
+      var noRecog = JSON.parse(STEP2_EXAMPLE);
+      noRecog.concepts[0].slides[1] = { id: 'x_recog', type: 'info', text: 'Zweite Info' };
+      checks.push({ ok: !ImportValidator.validateSlideImport(JSON.stringify(noRecog)).ok, label: '6. Konzept ohne Wiedererkennen-Slide wird abgelehnt' });
+      var noRec = JSON.parse(STEP2_EXAMPLE);
+      noRec.concepts[0].slides[2] = { id: 'x1', type: 'swipe', text: 'T', is_bullshit: false, fix: 'ok' };
+      checks.push({ ok: !ImportValidator.validateSlideImport(JSON.stringify(noRec)).ok, label: '7. Fehlendes recall-Slide wird abgelehnt' });
+      var dup = JSON.parse(STEP2_EXAMPLE);
+      dup.concepts[1].slides[0].id = 'vr1';
+      checks.push({ ok: !ImportValidator.validateSlideImport(JSON.stringify(dup)).ok, label: '8. Doppelte IDs werden abgelehnt' });
+      var badIdx = JSON.parse(STEP2_EXAMPLE);
+      badIdx.concepts[1].slides[1].correct_index = 5;
+      checks.push({ ok: !ImportValidator.validateSlideImport(JSON.stringify(badIdx)).ok, label: '9. Ungültiger correct_index wird abgelehnt' });
+      var badWord = JSON.parse(STEP2_EXAMPLE);
+      badWord.concepts[0].slides[1].wrong_phrase = 'FehltImSatz';
+      checks.push({ ok: !ImportValidator.validateSlideImport(JSON.stringify(badWord)).ok, label: '10. Fehlendes wrong_word im Text wird abgelehnt' });
+      var flatArr = ImportValidator.validateSlideImport(JSON.stringify([{ id: 'f1', type: 'info', text: 'Bypass' }]));
+      checks.push({ ok: !flatArr.ok, label: '11. Flaches Array ohne concepts-Struktur wird abgelehnt (kein Bypass)' });
+      var ts = createEmptyStore();
+      var base = importDeckIntoStore(ts, ImportValidator.validateSlideImport(STEP2_EXAMPLE).parsed, { activate: true });
+      var app = importDeckIntoStore(ts, ImportValidator.validateSlideImport(STEP2_EXAMPLE).parsed, { appendToDeckId: base.deck.id, activate: true });
+      checks.push({ ok: app.appended && base.deck.concepts.length === 4, label: '12. Anhängen an bestehendes Deck funktioniert sauber' });
+    } catch (err) {
+      checks.push({ ok: false, label: 'Fehler: ' + err.message });
+    }
+    renderTestResult(resA3El, 'A3-Test', checks);
+  }
+
+  function runA4Tests() {
+    var checks = [];
+    try {
+      var ts = createEmptyStore();
+      var src = {
+        title: 'A4',
+        concepts: [{
+          id: 'c1', title: 'K1', slides: [{
+            id: 'r1', type: 'recall', prompt: 'Frage?', answer: 'GEHEIM_A4', keypoints: ['KP_1_A4', 'KP_2_A4'],
+            comments: [{ author: '@alltag', text: 'SPOILER' }]
+          }]
+        }]
+      };
+      var imp = importDeckIntoStore(ts, src, { activate: true });
+      var sl = imp.deck.concepts[0].slides[0];
+      var item = { slide: sl, conceptTitle: 'K1', isRetry: false, resolved: false, recallPhase: 'prompt', isCorrect: null };
+      var el = createSlideElement(item);
+
+      checks.push({ ok: (el.textContent || '').indexOf('GEHEIM_A4') === -1 && (el.textContent || '').indexOf('KP_1_A4') === -1, label: '1. Prompt-Phase hat weder Antwort noch Keypoints im DOM' });
+      checks.push({ ok: isCommentsLockedForItem(item) === true && isGateLockedForItem(item) === true, label: '2. Kommentare & Weiterswipen sind in Phase "prompt" gesperrt' });
+      revealRecallItem(item, el);
+      checks.push({ ok: (el.textContent || '').indexOf('GEHEIM_A4') !== -1 && (el.textContent || '').indexOf('KP_1_A4') !== -1 && !isCommentsLockedForItem(item), label: '3. Aufdecken rendert Antwort & Keypoints und entsperrt Kommentare' });
+      checks.push({ ok: isGateLockedForItem(item) === true, label: '4. Weiterswipen bleibt bis zur Bewertung gesperrt' });
+      item.recallPhase = 'rated';
+      item.resolved = true;
+      var rec = recordAttemptInStore(ts, { conceptId: sl.conceptId, slideId: sl.id, type: 'recall', result: 'correct', now: Date.now(), sessionId: 'a4s1' });
+      checks.push({ ok: !isGateLockedForItem(item) && rec.attempt.type === 'recall' && rec.attempt.result === 'correct', label: '5. Bewertung loggt recall-Attempt & entsperrt Weiterswipen' });
+      var sel = new FeedSelector(imp.deck, ts);
+      sel.servedCount = 1;
+      sel.scheduleRetry(sl.conceptId, sl.id);
+      checks.push({ ok: sel.sessionRetries.length === 1 && sel.sessionRetries[0].eligibleAtStep === 5, label: '6. "Nicht gewusst" plant A5-Wiederholung nach 3 anderen Slides' });
+    } catch (err) {
+      checks.push({ ok: false, label: 'Fehler: ' + err.message });
+    }
+    renderTestResult(resA4El, 'A4-Test', checks);
+  }
+
+  function makeSyntheticDeck(numConcepts) {
+    var concepts = [];
+    for (var i = 1; i <= numConcepts; i++) {
+      concepts.push({
+        id: 'c' + i,
+        title: 'Konzept ' + i,
+        slides: [
+          { id: 'c' + i + '_s1', type: 'swipe', text: 'Aussage ' + i, is_bullshit: false, fix: 'OK' },
+          { id: 'c' + i + '_s2', type: 'tap_choice', text: 'Frage ' + i, options: ['A', 'B', 'C', 'D'], correct_index: 2, fix: 'C' },
+          { id: 'c' + i + '_s3', type: 'recall', prompt: 'Recall ' + i, answer: 'Antwort ' + i, keypoints: ['KP ' + i] }
+        ]
+      });
+    }
+    return { title: 'A5 Test Deck', concepts: concepts };
+  }
+
+  function runA5Tests() {
+    var checks = [];
+    var T0 = Date.UTC(2026, 10, 30, 12, 0, 0);
+    try {
+      // 1. Wrong answer retries earliest after 3 other slides (not at steps 1-3, fires at step 4)
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true });
+        var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var p1 = sel.next();
+        recordAttemptInStore(ts, { conceptId: p1.conceptId, slideId: p1.slide.id, type: p1.slide.type, result: 'wrong', now: T0, sessionId: 'a5_1' });
+        sel.scheduleRetry(p1.conceptId, p1.slide.id);
+        var p2 = sel.next(), p3 = sel.next(), p4 = sel.next(), p5 = sel.next();
+        var ok = p2.conceptId !== p1.conceptId && p3.conceptId !== p1.conceptId && p4.conceptId !== p1.conceptId &&
+                 p5.conceptId === p1.conceptId && p5.isRetry === true;
+        checks.push({ ok: ok, label: '1. Falsche Antwort kommt frühestens nach 3 anderen Slides (Step 5)' });
+      })();
+
+      // 2. Hä? mark triggers retry earliest after 3 other slides
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true });
+        var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var p1 = sel.next();
+        ensureConceptState(ts, p1.conceptId).huh = true;
+        sel.scheduleRetry(p1.conceptId, p1.slide.id);
+        var p2 = sel.next(), p3 = sel.next(), p4 = sel.next(), p5 = sel.next();
+        var ok = p2.conceptId !== p1.conceptId && p3.conceptId !== p1.conceptId && p4.conceptId !== p1.conceptId &&
+                 p5.conceptId === p1.conceptId && p5.isRetry === true;
+        checks.push({ ok: ok, label: '2. „Hä?“-Markierung plant Wiederholung frühestens nach 3 anderen Slides' });
+      })();
+
+      // 3. Due concepts strictly prioritized by lowest stage first, then longest overdue first
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(4), { activate: true });
+        var cs = imp.deck.concepts;
+        // c0: stage 2, very overdue (-10d); c1: stage 1, overdue (-2d); c2: stage 1, overdue (-5d); c3: stage 3, overdue (-20d)
+        ts.conceptStates[cs[0].id] = normalizeConceptState(cs[0].id, { stage: 2, dueAt: T0 - 10 * DAY_MS });
+        ts.conceptStates[cs[1].id] = normalizeConceptState(cs[1].id, { stage: 1, dueAt: T0 - 2 * DAY_MS });
+        ts.conceptStates[cs[2].id] = normalizeConceptState(cs[2].id, { stage: 1, dueAt: T0 - 5 * DAY_MS });
+        ts.conceptStates[cs[3].id] = normalizeConceptState(cs[3].id, { stage: 3, dueAt: T0 - 20 * DAY_MS });
+
+        var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var o1 = sel.next();
+        ts.conceptStates[o1.conceptId].dueAt = T0 + DAY_MS;
+        var o2 = sel.next();
+        ts.conceptStates[o2.conceptId].dueAt = T0 + DAY_MS;
+        var o3 = sel.next();
+        ts.conceptStates[o3.conceptId].dueAt = T0 + DAY_MS;
+        var o4 = sel.next();
+        var ok = o1.conceptId === cs[2].id && o2.conceptId === cs[1].id && o3.conceptId === cs[0].id && o4.conceptId === cs[3].id;
+        checks.push({ ok: ok, label: '3. Fällige Konzepte: niedrigste Stufe zuerst, dann längste Überfälligkeit' });
+      })();
+
+      // 4. New concepts rate-limited to at most every 3rd slide when due material exists
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(6), { activate: true });
+        var cs = imp.deck.concepts;
+        // 4 due (c0..c3), 2 new (c4..c5)
+        for (var i = 0; i < 4; i++) {
+          ts.conceptStates[cs[i].id] = normalizeConceptState(cs[i].id, { stage: 1, dueAt: T0 - (4 - i) * DAY_MS });
+        }
+        var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var cats = [];
+        for (var k = 0; k < 6; k++) {
+          var p = sel.next();
+          cats.push(p.sourceCategory);
+          ts.conceptStates[p.conceptId].stage = 2;
+          ts.conceptStates[p.conceptId].dueAt = T0 + 3 * DAY_MS;
+        }
+        // Expect: due, due, new, due, due, new
+        var ok = cats[0] === 'due' && cats[1] === 'due' && cats[2] === 'new' && cats[3] === 'due' && cats[4] === 'due' && cats[5] === 'new';
+        checks.push({ ok: ok, label: '4. Neue Konzepte bei fälligem Stoff höchstens jede 3. Slide' });
+      })();
+
+      // 5. Never serves the same concept twice in a row
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(3), { activate: true });
+        var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var prev = null, noRepeat = true;
+        for (var i = 0; i < 8; i++) {
+          var p = sel.next();
+          if (p.done) break;
+          if (p.conceptId === prev) { noRepeat = false; break; }
+          prev = p.conceptId;
+        }
+        checks.push({ ok: noRepeat, label: '5. Nie dasselbe Konzept zweimal direkt hintereinander' });
+      })();
+
+      // 6. Picks least-recently-seen slide variant (unseen first, then oldest timestamp)
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true });
+        var c0 = imp.deck.concepts[0];
+        ts.slideSeenAt[c0.slides[0].id] = T0 - 1000;
+        ts.slideSeenAt[c0.slides[1].id] = T0 - 5000;
+        // c0.slides[2] is unseen (0). c0 ist fällig – bei neuen Konzepten gilt zuerst B1 (Schätzfrage).
+        ts.conceptStates[c0.id] = normalizeConceptState(c0.id, { stage: 1, dueAt: T0 - DAY_MS, lastProgressAt: T0 - 2 * DAY_MS });
+        var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var pick1 = sel.next();
+        var other = sel.next(); // c1
+        // Now all 3 slides of c0 have timestamps; slides[1] has oldest (T0 - 5000)
+        var pick2 = sel.next();
+        var ok = pick1.slide.id === c0.slides[2].id && pick2.slide.id === c0.slides[1].id;
+        checks.push({ ok: ok, label: '6. Wählt am längsten nicht gesehene Variante (ungesehen → ältester Zeitstempel)' });
+      })();
+
+      // 7. tap_choice options shuffled without mutating original slide & displayCorrectIndex matches
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(1), { activate: true });
+        var origSlide = imp.deck.concepts[0].slides[1];
+        var origOrder = origSlide.options.slice();
+        var trueAnswer = origSlide.options[origSlide.correct_index];
+        ts.slideSeenAt[imp.deck.concepts[0].slides[0].id] = T0 - 100;
+        ts.slideSeenAt[imp.deck.concepts[0].slides[2].id] = T0 - 100;
+        // Deterministic rng that reverses order
+        var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; }, rngFn: function () { return 0; } });
+        var p = sel.next();
+        var unchangedOrig = JSON.stringify(origSlide.options) === JSON.stringify(origOrder);
+        var changedDisplay = JSON.stringify(p.displayOptions) !== JSON.stringify(origOrder);
+        var correctMatches = p.displayOptions[p.displayCorrectIndex] === trueAnswer;
+        checks.push({ ok: unchangedOrig && changedDisplay && correctMatches, label: '7. tap_choice-Optionen gemischt ohne Original zu mutieren; Index stimmt' });
+      })();
+
+      // 8. Insufficient spacing (<3 slides left) defers retry to next session & surfaces immediately next session
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true });
+        var sel1 = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var p1 = sel1.next();
+        recordAttemptInStore(ts, { conceptId: p1.conceptId, slideId: p1.slide.id, type: p1.slide.type, result: 'wrong', now: T0, sessionId: 'def1' });
+        sel1.scheduleRetry(p1.conceptId, p1.slide.id);
+        var p2 = sel1.next();
+        recordAttemptInStore(ts, { conceptId: p2.conceptId, slideId: p2.slide.id, type: p2.slide.type, result: 'correct', now: T0, sessionId: 'def1' });
+        var p3 = sel1.next(); // Only 1 other slide was served; cannot satisfy 3-slide gap -> defer!
+        var deferredOk = p3.done === true && p3.deferredCount === 1 && ts.conceptStates[p1.conceptId].pendingNextSession === true;
+
+        // Next session immediately picks deferred concept
+        var sel2 = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0 + 60000; } });
+        var nextSessPick = sel2.next();
+        var ok = deferredOk && !nextSessPick.done && nextSessPick.conceptId === p1.conceptId;
+        checks.push({ ok: ok, label: '8. Zu kleiner Abstand verschiebt Wiederholung in nächste Sitzung & holt sie dort sofort' });
+      })();
+
+      // 9. Combined mixed-deck simulation (due + new + wrong answers) passes all invariants
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(6), { activate: true });
+        var cs = imp.deck.concepts;
+        ts.conceptStates[cs[0].id] = normalizeConceptState(cs[0].id, { stage: 1, dueAt: T0 - 4 * DAY_MS });
+        ts.conceptStates[cs[1].id] = normalizeConceptState(cs[1].id, { stage: 2, dueAt: T0 - 2 * DAY_MS });
+        var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var prev = null, noBackToBack = true, retriedProperly = false, wrongConcept = null, stepsSinceWrong = 0;
+
+        for (var step = 1; step <= 10; step++) {
+          var p = sel.next();
+          if (p.done) break;
+          if (p.conceptId === prev) noBackToBack = false;
+          prev = p.conceptId;
+          if (wrongConcept) {
+            if (p.conceptId === wrongConcept) {
+              retriedProperly = (stepsSinceWrong >= 3 && p.isRetry === true);
+              wrongConcept = null;
+            } else {
+              stepsSinceWrong++;
+            }
+          }
+          if (step === 1) {
+            wrongConcept = p.conceptId;
+            stepsSinceWrong = 0;
+            recordAttemptInStore(ts, { conceptId: p.conceptId, slideId: p.slide.id, type: p.slide.type, result: 'wrong', now: T0, sessionId: 'mix1' });
+            sel.scheduleRetry(p.conceptId, p.slide.id);
+          } else {
+            recordAttemptInStore(ts, { conceptId: p.conceptId, slideId: p.slide.id, type: p.slide.type, result: 'correct', now: T0, sessionId: 'mix1' });
+          }
+        }
+        checks.push({ ok: noBackToBack && retriedProperly, label: '9. Kombi-Simulation (fällig + neu + falsch) erfüllt alle A5-Invarianten' });
+      })();
+
+      // 10. Deferred retry (pendingNextSession) finishes cleanly in Session 2 without infinite loop
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true });
+        var sel1 = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var p1 = sel1.next();
+        recordAttemptInStore(ts, { conceptId: p1.conceptId, slideId: p1.slide.id, type: p1.slide.type, result: 'wrong', now: T0, sessionId: 'loop1' });
+        var dueAfterWrong = ts.conceptStates[p1.conceptId].dueAt;
+        sel1.scheduleRetry(p1.conceptId, p1.slide.id);
+        var p2 = sel1.next();
+        recordAttemptInStore(ts, { conceptId: p2.conceptId, slideId: p2.slide.id, type: p2.slide.type, result: 'correct', now: T0, sessionId: 'loop1' });
+        var end1 = sel1.next(); // Defers p1 without corrupting dueAt!
+        var dueUnchanged = ts.conceptStates[p1.conceptId].dueAt === dueAfterWrong;
+
+        var sel2 = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0 + 600000; } });
+        var s2p1 = sel2.next();
+        recordAttemptInStore(ts, { conceptId: s2p1.conceptId, slideId: s2p1.slide.id, type: s2p1.slide.type, result: 'correct', now: T0 + 600000, sessionId: 'loop2' });
+        var end2 = sel2.next();
+        var ok = end1.done && dueUnchanged && s2p1.conceptId === p1.conceptId && end2.done === true;
+        checks.push({ ok: ok, label: '10. Verschobene Wiederholung endet nach richtiger Antwort sauber ohne Endlosschleife' });
+      })();
+
+      // 11. Due concept skips info slide; Stage 2 (>= 2d) prefers recall
+      (function () {
+        var ts = createEmptyStore();
+        var src = {
+          title: 'InfoSkip',
+          concepts: [{
+            id: 'c1',
+            title: 'K1',
+            slides: [
+              { id: 's_info', type: 'info', text: 'Erklärung' },
+              { id: 's_swipe', type: 'swipe', text: 'Aussage', is_bullshit: false, fix: 'ok' },
+              { id: 's_recall', type: 'recall', prompt: 'Frage?', answer: 'Antwort', keypoints: ['KP'] }
+            ]
+          }]
+        };
+        var imp = importDeckIntoStore(ts, src, { activate: true });
+        var c0 = imp.deck.concepts[0];
+        // Stage 1 due: s_info is unseen (0), s_swipe & s_recall seen -> must STILL skip s_info!
+        ts.slideSeenAt[c0.slides[1].id] = T0 - 2000;
+        ts.slideSeenAt[c0.slides[2].id] = T0 - 1000;
+        ts.conceptStates[c0.id] = normalizeConceptState(c0.id, { stage: 1, dueAt: T0 - DAY_MS, lastProgressAt: T0 - 2 * DAY_MS });
+        var selA = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var pickA = selA.next();
+
+        // Stage 2 due >= 2d: s_swipe is older than s_recall -> must STILL prefer s_recall!
+        ts.slideSeenAt[c0.slides[1].id] = T0 - 5000;
+        ts.slideSeenAt[c0.slides[2].id] = T0 - 1000;
+        ts.conceptStates[c0.id] = normalizeConceptState(c0.id, { stage: 2, dueAt: T0 - DAY_MS, lastProgressAt: T0 - 3 * DAY_MS });
+        var selB = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var pickB = selB.next();
+        checks.push({ ok: pickA.slide.type !== 'info' && pickB.slide.type === 'recall', label: '11. Fälliges Konzept überspringt info-Slide; Stufe 2 (>= 2d) bevorzugt recall' });
+      })();
+
+      // 12. F5 reload mid-session rescues queued retries via savedRetries -> pendingNextSession
+      (function () {
+        var ts = createEmptyStore();
+        var imp = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true });
+        var sel1 = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+        var p1 = sel1.next();
+        recordAttemptInStore(ts, { conceptId: p1.conceptId, slideId: p1.slide.id, type: p1.slide.type, result: 'wrong', now: T0, sessionId: 'f5_1' });
+        sel1.scheduleRetry(p1.conceptId, p1.slide.id);
+        saveStore(ts, TEST_TMP_KEY);
+
+        // Simulate page reload (F5)
+        var reloaded = loadStore(TEST_TMP_KEY);
+        SafeStorage.removeItem(TEST_TMP_KEY);
+        var sel2 = new FeedSelector(reloaded.decks[0], reloaded, { nowFn: function () { return T0 + 5000; } });
+        var rescuedPick = sel2.next();
+        var ok = !rescuedPick.done && rescuedPick.conceptId === p1.conceptId && reloaded.savedRetries[reloaded.decks[0].id].length === 0;
+        checks.push({ ok: ok, label: '12. F5-Reload rettet geplante Wiederholungen über savedRetries in nächste Sitzung' });
+      })();
+    } catch (err) {
+      checks.push({ ok: false, label: 'Fehler: ' + err.message });
+    }
+    renderTestResult(resA5El, 'A5-Test', checks);
+  }
+
+  function localIsoDate(ms) {
+    var d = new Date(ms);
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+
+  /** Simuliert tägliche Sitzungen bis zur Prüfung; jede Antwort richtig. */
+  function simulateExamRun(daysLead, nConcepts) {
+    var ts = createEmptyStore();
+    var imp = importDeckIntoStore(ts, makeSyntheticDeck(nConcepts), { activate: true });
+    var start = new Date(2026, 11, 1, 10, 0, 0).getTime();
+    imp.deck.examDate = localIsoDate(start + daysLead * DAY_MS);
+    var examAt = examAtForDeck(imp.deck);
+    var out = { plan0: computeExamPlan(imp.deck, ts, start), dueBeforeExam: true, capRespected: true, perDay: [], examAt: examAt };
+    for (var day = 0; day < daysLead; day++) {
+      var now = start + day * DAY_MS;
+      var dayPlan = computeExamPlan(imp.deck, ts, now);
+      var sessionId = 'sim_' + day;
+      var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return now; }, sessionId: sessionId });
+      var introduced = 0;
+      for (var k = 0; k < 400; k++) {
+        var p = sel.next();
+        if (p.done) break;
+        if (ensureConceptState(ts, p.conceptId).stage === 0) introduced++;
+        var rec = recordAttemptInStore(ts, { conceptId: p.conceptId, slideId: p.slide.id, type: p.slide.type, result: 'correct', pretest: p.isPretest, now: now, sessionId: sessionId });
+        sel.onAnswered(p, 'correct', '');
+        if (rec.state.dueAt !== null && rec.state.dueAt > examAt) out.dueBeforeExam = false;
+        now += 60000;
+      }
+      if (introduced > dayPlan.newPerDay) out.capRespected = false;
+      out.perDay.push(introduced);
+    }
+    var cs = imp.deck.concepts;
+    out.allIntroduced = cs.every(function (c) { return ts.conceptStates[c.id].stage >= 1; });
+    out.progress = computeDeckProgress(imp.deck, ts);
+    return out;
+  }
+
+  function runBTests() {
+    var checks = [];
+    var T0 = Date.UTC(2026, 11, 1, 10, 0, 0);
+    function test(label, fn) {
+      try { checks.push({ ok: Boolean(fn()), label: label }); }
+      catch (err) { checks.push({ ok: false, label: label + ' – Fehler: ' + err.message }); }
+    }
+    function answerAll(sel, ts, steps, resultFn, now) {
+      var served = [];
+      for (var i = 0; i < steps; i++) {
+        var p = sel.next();
+        if (p.done) break;
+        served.push(p);
+        if (p.slide.type === 'info') continue;
+        var r = resultFn ? resultFn(p, i) : 'correct';
+        recordAttemptInStore(ts, { conceptId: p.conceptId, slideId: p.slide.id, type: p.slide.type, result: r, pretest: p.isPretest, now: now, sessionId: 'b_sess' });
+        sel.onAnswered(p, r, '');
+      }
+      return served;
+    }
+
+    // ---- B1 ----
+    test('B1.1 Neue Konzepte starten mit Schätzfrage/These, die Erklärung ist die Auflösung', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, createDemoDeckSource(), { activate: true });
+      var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+      var served = answerAll(sel, ts, 40, null, T0);
+      var firstPerConcept = {};
+      served.forEach(function (p) { if (!firstPerConcept[p.conceptId]) firstPerConcept[p.conceptId] = p; });
+      return Object.keys(firstPerConcept).length === 4 && Object.keys(firstPerConcept).every(function (cid) {
+        var f = firstPerConcept[cid];
+        return f.isPretest && f.slide.type !== 'info' && f.resolutionInfo && f.resolutionInfo.type === 'info';
+      });
+    });
+    test('B1.2 Nie zwei info-Slides direkt hintereinander (Demo + reine Info-Konzepte)', function () {
+      var ts = createEmptyStore();
+      var src = {
+        title: 'Gemischt',
+        concepts: [
+          { id: 'a', title: 'A', slides: [{ id: 'a1', type: 'info', text: 'Nur Info A' }] },
+          { id: 'b', title: 'B', slides: [{ id: 'b1', type: 'info', text: 'Nur Info B' }] },
+          { id: 'c', title: 'C', slides: [{ id: 'c1', type: 'info', text: 'Info C' }, { id: 'c2', type: 'swipe', text: 'These', is_bullshit: false, fix: 'ok' }, { id: 'c3', type: 'recall', prompt: 'P', answer: 'A', keypoints: ['K'] }] }
+        ]
+      };
+      var imp = importDeckIntoStore(ts, src, { activate: true });
+      var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+      var s1 = answerAll(sel, ts, 20, null, T0);
+      var ts2 = createEmptyStore();
+      var imp2 = importDeckIntoStore(ts2, createDemoDeckSource(), { activate: true });
+      var sel2 = new FeedSelector(imp2.deck, ts2, { nowFn: function () { return T0; } });
+      var s2 = answerAll(sel2, ts2, 40, function (p, i) { return i % 3 === 0 ? 'wrong' : 'correct'; }, T0);
+      function noDoubleInfo(list) {
+        for (var i = 1; i < list.length; i++) if (list[i].slide.type === 'info' && list[i - 1].slide.type === 'info') return false;
+        return true;
+      }
+      return s1.length >= 3 && noDoubleInfo(s1) && noDoubleInfo(s2);
+    });
+    test('B1.3 Erste Antwort wird protokolliert, ein Fehler wirkt nicht negativ', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true });
+      var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+      var p = sel.next();
+      var rec = recordAttemptInStore(ts, { conceptId: p.conceptId, slideId: p.slide.id, type: p.slide.type, result: 'wrong', confidence: 'sure', pretest: p.isPretest, now: T0, sessionId: 'b1' });
+      sel.onAnswered(p, 'wrong', 'sure');
+      var retry = sel.sessionRetries[0];
+      return p.isPretest && rec.attempt.pretest === true && rec.attempt.result === 'wrong' &&
+        rec.state.stage === 1 && rec.state.sureWrong === false && retry && retry.followUp === true && retry.priority === 0;
+    });
+
+    // ---- B2 ----
+    test('B2.1 Jede Frage hat „Kein Plan“ (swipe, tap_error, tap_choice, recall, exam_task)', function () {
+      var types = [
+        { id: 'x1', type: 'swipe', text: 'T', is_bullshit: true, fix: 'F', conceptId: 'c' },
+        { id: 'x2', type: 'tap_error', text: 'Ein Satz', wrong_phrase: 'Satz', fix: 'F', conceptId: 'c' },
+        { id: 'x3', type: 'tap_choice', text: 'Q', options: ['a', 'b'], correct_index: 0, fix: 'F', conceptId: 'c' },
+        { id: 'x4', type: 'recall', prompt: 'P', answer: 'A', keypoints: ['K'], conceptId: 'c' },
+        { id: 'x5', type: 'exam_task', task: 'T', solution: 'S', rubric: ['R'], conceptId: 'c' }
+      ];
+      return types.every(function (s) {
+        var el = createSlideElement({ slide: s, conceptTitle: 'K', resolved: false, recallPhase: SELF_RATED_TYPES[s.type] ? 'prompt' : null });
+        return Boolean(el.querySelector('[data-action="no-clue"]'));
+      });
+    });
+    test('B2.2 „Kein Plan“ = unknown: Stufe 1 und Wiederholung mit anderer Variante', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true });
+      var cs = imp.deck.concepts;
+      ts.conceptStates[cs[0].id] = normalizeConceptState(cs[0].id, { stage: 2, dueAt: T0 - DAY_MS, lastProgressAt: T0 - 3 * DAY_MS });
+      var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+      var p1 = sel.next();
+      var rec = recordAttemptInStore(ts, { conceptId: p1.conceptId, slideId: p1.slide.id, type: p1.slide.type, result: 'unknown', now: T0, sessionId: 'b2' });
+      sel.onAnswered(p1, 'unknown', '');
+      var later = [sel.next(), sel.next(), sel.next(), sel.next()];
+      var back = later[3];
+      return rec.state.stage === 1 && rec.attempt.result === 'unknown' && back.conceptId === p1.conceptId && back.isRetry && back.slide.id !== p1.slide.id;
+    });
+    test('B2.3 Wischen: kurz = unsicher, weit = sicher, unter der Schwelle keine Antwort', function () {
+      return swipeConfidence(40) === null && swipeConfidence(SWIPE_COMMIT_PX) === 'unsure' &&
+        swipeConfidence(SWIPE_SURE_PX - 1) === 'unsure' && swipeConfidence(SWIPE_SURE_PX) === 'sure' &&
+        Boolean(createSlideElement({ slide: { id: 'm', type: 'swipe', text: 'T', is_bullshit: false, conceptId: 'c' }, conceptTitle: 'K' }).querySelector('.swipe-meter'));
+    });
+    test('B2.4 Chip „geraten“ bei Buttons; confidence landet im Attempt', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, makeSyntheticDeck(1), { activate: true });
+      var sl = imp.deck.concepts[0].slides[1];
+      var el = createSlideElement({ slide: sl, conceptTitle: 'K', resolved: false, isPretest: false });
+      var item = { guess: true };
+      var a = recordAttemptInStore(ts, { conceptId: sl.conceptId, slideId: sl.id, type: sl.type, result: 'correct', confidence: selectionConfidence(item), now: T0, sessionId: 'x' });
+      var b = recordAttemptInStore(ts, { conceptId: sl.conceptId, slideId: sl.id, type: sl.type, result: 'wrong', confidence: 'sure', now: T0, sessionId: 'x' });
+      return Boolean(el.querySelector('.guess-chip')) && ts.attempts[0].confidence === 'unsure' && ts.attempts[1].confidence === 'sure' && a && b;
+    });
+    test('B2.5 Ab Stufe 1: richtig und unsicher hebt keine Stufe', function () {
+      var s1 = normalizeConceptState('c', { stage: 1, dueAt: T0, lastProgressAt: T0 - DAY_MS, lastSessionId: 'old', intervalMs: DAY_MS });
+      var unsure = applyAttempt(s1, { type: 'swipe', result: 'correct', confidence: 'unsure' }, T0, 'new');
+      var sure = applyAttempt(s1, { type: 'swipe', result: 'correct', confidence: 'sure' }, T0, 'new');
+      var s0 = applyAttempt(normalizeConceptState('d', null), { type: 'swipe', result: 'correct', confidence: 'unsure' }, T0, 'new');
+      return unsure.stage === 1 && sure.stage === 2 && s0.stage === 1;
+    });
+    test('B2.6 Sicher und falsch bekommt höchste Priorität', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, makeSyntheticDeck(8), { activate: true });
+      var cs = imp.deck.concepts;
+      for (var i = 0; i < 8; i++) ts.conceptStates[cs[i].id] = normalizeConceptState(cs[i].id, { stage: 2, dueAt: T0 + DAY_MS });
+      var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+      sel.servedCount = 1;
+      sel.scheduleRetry(cs[0].id, cs[0].slides[0].id, { priority: 0 });
+      sel.servedCount = 2;
+      sel.scheduleRetry(cs[1].id, cs[1].slides[0].id, { priority: 2 });
+      sel.servedCount = 6;
+      sel.lastConceptId = null;
+      var first = sel.next();
+      // Fällige: sicher+falsch vor niedrigerer Stufe
+      var ts2 = createEmptyStore();
+      var imp2 = importDeckIntoStore(ts2, makeSyntheticDeck(2), { activate: true });
+      var c2 = imp2.deck.concepts;
+      ts2.conceptStates[c2[0].id] = normalizeConceptState(c2[0].id, { stage: 1, dueAt: T0 - 5 * DAY_MS });
+      ts2.conceptStates[c2[1].id] = normalizeConceptState(c2[1].id, { stage: 1, dueAt: T0 - DAY_MS, sureWrong: true });
+      var sel2 = new FeedSelector(imp2.deck, ts2, { nowFn: function () { return T0; } });
+      return first.conceptId === cs[1].id && sel2.next().conceptId === c2[1].id;
+    });
+
+    // ---- B3 ----
+    test('B3.1 Kommentare vor der Antwort gesperrt (alle Fragetypen), danach frei', function () {
+      var mk = function (type, extra) { return Object.assign({ slide: { id: 'q', type: type, conceptId: 'c' }, resolved: false, recallPhase: SELF_RATED_TYPES[type] ? 'prompt' : null }, extra || {}); };
+      var lockedBefore = ['swipe', 'tap_error', 'tap_choice', 'recall', 'exam_task'].every(function (t) { return isCommentsLockedForItem(mk(t)); });
+      var openAfter = ['swipe', 'tap_error', 'tap_choice'].every(function (t) { return !isCommentsLockedForItem(mk(t, { resolved: true })); }) &&
+        !isCommentsLockedForItem(mk('recall', { recallPhase: 'revealed' })) && !isCommentsLockedForItem(mk('info', { resolved: true }));
+      return lockedBefore && openAfter && openCommentsForItem(mk('swipe')) === false && !isCommentsOpen;
+    });
+
+    // ---- B4 ----
+    test('B4.1 „völlig mühelos“: jedes Wort der Phrase zählt als Treffer', function () {
+      var slide = { text: 'Aktives Abrufen wirkt so stark, weil dein Gehirn den Stoff völlig mühelos kopiert.', wrong_phrase: 'völlig mühelos' };
+      var parts = slide.text.split(/(\s+)/);
+      var iV = parts.indexOf('völlig'), iM = parts.indexOf('mühelos'), iS = parts.indexOf('Stoff');
+      return evaluateTapError(slide, iV) && evaluateTapError(slide, iM) && !evaluateTapError(slide, iS);
+    });
+    test('B4.2 Doppeltes Wort: nur das markierte Vorkommen zählt', function () {
+      var s1 = { text: 'Der Hund beißt den Hund.', wrong_phrase: 'Hund', wrong_occurrence: 2 };
+      var p1 = s1.text.split(/(\s+)/);
+      var s2 = { text: 'Die Katze jagt die Maus', wrong_phrase: 'die Maus' };
+      var p2 = s2.text.split(/(\s+)/);
+      return !evaluateTapError(s1, p1.indexOf('Hund')) && evaluateTapError(s1, p1.indexOf('Hund.')) &&
+        !evaluateTapError(s2, 0) && evaluateTapError(s2, p2.lastIndexOf('die')) && evaluateTapError(s2, p2.indexOf('Maus'));
+    });
+    test('B4.3 Import prüft Phrase und Vorkommen; altes wrong_word bleibt gültig', function () {
+      function deckWith(slide) {
+        var d = JSON.parse(STEP2_EXAMPLE);
+        d.concepts[0].slides[1] = Object.assign({ id: 'vr2', type: 'tap_error', fix: 'F' }, slide);
+        return JSON.stringify(d);
+      }
+      var okPhrase = ImportValidator.validateSlideImport(deckWith({ text: 'Er ist völlig mühelos.', wrong_phrase: 'völlig mühelos' })).ok;
+      var okLegacy = ImportValidator.validateSlideImport(deckWith({ text: 'Er ist mühelos.', wrong_word: 'mühelos' })).ok;
+      var badOcc = ImportValidator.validateSlideImport(deckWith({ text: 'Ein Hund.', wrong_phrase: 'Hund', wrong_occurrence: 2 })).ok;
+      var missing = ImportValidator.validateSlideImport(deckWith({ text: 'Ein Hund.', wrong_phrase: 'Katze' })).ok;
+      var built = buildSlide({ id: 'x', type: 'tap_error', text: 'Ein Hund.', wrong_word: 'Hund' }, 'd', 'c', 's1');
+      return okPhrase && okLegacy && !badOcc && !missing && built.wrong_phrase === 'Hund';
+    });
+
+    // ---- B5 ----
+    test('B5.1 Prüfung in 3 Tagen: gültiger Plan, nichts fällig nach der Prüfung', function () {
+      var r = simulateExamRun(3, 12);
+      return r.plan0 && !r.plan0.tooTight && r.plan0.newPerDay === 6 && r.allIntroduced && r.dueBeforeExam && r.capRespected && r.perDay[0] <= 6;
+    });
+    test('B5.2 Prüfung in 30 Tagen: neue Konzepte verteilt, Intervalle vor der Prüfung', function () {
+      var r = simulateExamRun(30, 40);
+      return r.plan0 && !r.plan0.tooTight && r.plan0.newPerDay === 2 && r.allIntroduced && r.dueBeforeExam && r.capRespected && r.progress.solid > 0;
+    });
+    test('B5.3 Zu knapp: App sagt es offen mit Anzahl offener Konzepte', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, makeSyntheticDeck(80), { activate: true });
+      var start = new Date(2026, 11, 1, 10, 0, 0).getTime();
+      imp.deck.examDate = localIsoDate(start + 3 * DAY_MS);
+      var plan = computeExamPlan(imp.deck, ts, start);
+      var txt = describeExamPlan(plan);
+      return plan.tooTight && txt.indexOf('80') !== -1 && /knapp/i.test(txt);
+    });
+    test('B5.4 Intervalle kürzen sich vor der Prüfung (Stufe 2 → Fälligkeit vor Termin)', function () {
+      var examAt = T0 + 2 * DAY_MS;
+      var s = normalizeConceptState('c', { stage: 1, dueAt: T0, lastProgressAt: T0 - DAY_MS, intervalMs: DAY_MS });
+      var up = applyAttempt(s, { type: 'swipe', result: 'correct' }, T0, 'x', { examAt: examAt });
+      var free = applyAttempt(s, { type: 'swipe', result: 'correct' }, T0, 'x', {});
+      return up.stage === 2 && up.dueAt < examAt && up.dueAt > T0 && free.dueAt === T0 + 3 * DAY_MS;
+    });
+
+    // ---- B6 ----
+    test('B6.1 Import nimmt Klausuraufgaben (exam_task, apply) an', function () {
+      var d = JSON.parse(STEP2_EXAMPLE);
+      d.concepts[0].slides.push({ id: 'ex1', type: 'exam_task', task: 'Prüfe den Fall.', solution: 'Lösungsweg …', rubric: ['Schritt 1'] });
+      d.concepts[1].slides.push({ id: 'ap1', type: 'tap_choice', apply: true, text: 'Fall?', options: ['a', 'b'], correct_index: 1, fix: 'b' });
+      var v = ImportValidator.validateSlideImport(JSON.stringify(d));
+      var bad = JSON.parse(JSON.stringify(d));
+      bad.concepts[0].slides[3].solution = '';
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, v.parsed, { activate: true });
+      var ex = imp.deck.concepts[0].slides.filter(function (s) { return s.type === 'exam_task'; })[0];
+      var ap = imp.deck.concepts[1].slides.filter(function (s) { return s.minStage === 2; })[0];
+      return v.ok && !ImportValidator.validateSlideImport(JSON.stringify(bad)).ok && ex && ex.minStage === 2 && ex.solution && ap;
+    });
+    test('B6.2 Klausuraufgaben erst ab Stufe 2; Lösung erst nach dem Aufdecken im DOM', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, createDemoDeckSource(), { activate: true });
+      var c3 = imp.deck.concepts[2];
+      var ex = c3.slides.filter(function (s) { return s.type === 'exam_task'; })[0];
+      var sel = new FeedSelector(imp.deck, ts, { nowFn: function () { return T0; } });
+      var earlyServed = answerAll(sel, ts, 40, null, T0).some(function (p) { return p.slide.type === 'exam_task'; });
+      var st2 = normalizeConceptState(c3.id, { stage: 2, dueAt: T0 - DAY_MS, lastProgressAt: T0 - 3 * DAY_MS });
+      var pick = new FeedSelector(imp.deck, ts)._pickVariantForConcept(c3, null, 'due', st2, T0);
+      var item = { slide: ex, conceptTitle: 'K', resolved: false, recallPhase: 'prompt' };
+      var el = createSlideElement(item);
+      var hidden = el.textContent.indexOf(ex.solution.slice(0, 30)) === -1;
+      revealRecallItem(item, el);
+      var shown = el.textContent.indexOf(ex.solution.slice(0, 30)) !== -1 && Boolean(el.querySelector('[data-rate="partial"]'));
+      return !earlyServed && SELF_RATED_TYPES[pick.type] && hidden && shown;
+    });
+    test('B6.3 Selbstbewertung fließt in den Lernstand (Gelöst → Stufe 3, Teilweise hebt nicht)', function () {
+      var s2 = normalizeConceptState('c', { stage: 2, dueAt: T0, lastProgressAt: T0 - 3 * DAY_MS, intervalMs: 3 * DAY_MS, lastSessionId: 'old' });
+      var solved = applyAttempt(s2, { type: 'exam_task', result: 'correct', confidence: '' }, T0, 'new');
+      var partial = applyAttempt(s2, { type: 'exam_task', result: 'correct', confidence: 'unsure' }, T0, 'new');
+      var failed = applyAttempt(s2, { type: 'exam_task', result: 'wrong', confidence: '' }, T0, 'new');
+      return solved.stage === 3 && partial.stage === 2 && failed.stage === 1;
+    });
+
+    // ---- B7 ----
+    test('B7.1 Übersicht je Deck: nie gesehen, wacklig, im Aufbau, sitzt', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, makeSyntheticDeck(4), { activate: true });
+      var cs = imp.deck.concepts;
+      for (var i = 1; i < 4; i++) ts.conceptStates[cs[i].id] = normalizeConceptState(cs[i].id, { stage: i });
+      var p = computeDeckProgress(imp.deck, ts);
+      var html = progressLegendHtml(p);
+      return p.never === 1 && p.shaky === 1 && p.building === 1 && p.solid === 1 && /nie gesehen/.test(html) && /wacklig/.test(html) && /im Aufbau/.test(html) && /sitzt/.test(html);
+    });
+    test('B7.2 Zwei Lernstände deutlich unterscheidbar (Nebel vs. Gitter), Farbe je Deck stabil', function () {
+      var ts = createEmptyStore();
+      var a = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true }).deck;
+      var b = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: false }).deck;
+      b.concepts.forEach(function (c) { ts.conceptStates[c.id] = normalizeConceptState(c.id, { stage: 3 }); });
+      var pa = backgroundParamsFor(a, ts), pb = backgroundParamsFor(b, ts);
+      return pa.order === 0 && pb.order === 1 && backgroundParamsFor(a, ts).hue === pa.hue && TOPIC_HUES.indexOf(pa.hue) !== -1;
+    });
+    test('B7.3 Fehler als kurzer Partikelpuls statt Vollbild-Aufleuchten; Text ohne Alarmrot', function () {
+      var saved = { color: pulseState.color.slice(), strength: pulseState.strength, start: pulseState.start };
+      pulseBokeh('wrong');
+      var t0 = pulseState.start;
+      // Welle: Mitte reagiert früher als der Rand, nach Ablauf ist der Puls vorbei
+      var center = pulseAt(t0 + 120, canvasW / 2, canvasH / 2);
+      var edgeEarly = reducedMotion ? 0 : pulseAt(t0 + 20, 0, 0);
+      var after = pulseAt(t0 + PULSE_MS + PULSE_SPREAD_MS + 50, canvasW / 2, canvasH / 2);
+      var wave = center > 0.5 && edgeEarly === 0 && after === 0;
+      pulseState.color = saved.color; pulseState.strength = saved.strength; pulseState.start = saved.start;
+      var probe = document.createElement('div');
+      probe.className = 'reveal';
+      probe.innerHTML = '<span class="reveal-status is-err">x</span>';
+      document.body.appendChild(probe);
+      var col = getComputedStyle(probe.querySelector('.reveal-status')).color;
+      document.body.removeChild(probe);
+      var m = col.match(/\d+/g).map(Number);
+      var noOverlay = String(drawBokehFrame).indexOf('fillRect(0, 0, canvasW, canvasH)') === String(drawBokehFrame).lastIndexOf('fillRect(0, 0, canvasW, canvasH)');
+      return wave && noOverlay && !(m[0] > 200 && m[1] < 130);
+    });
+    test('B7.4 Partikel schweben sanft in Scrollrichtung – ohne Sprung, weich an und aus', function () {
+      if (reducedMotion) return true;
+      var saved = { vel: flow.vel, target: flow.target, sway: flow.sway };
+      function run(dir) {
+        flow.vel = 0; flow.target = 0; flow.sway = 0;
+        nudgeParticles(dir);
+        var noJump = flow.vel === 0 && flow.sway === 0;
+        var v = [], maxStep = 0, prev = 0;
+        for (var k = 0; k < 240; k++) {
+          stepFlow(1);
+          v.push(flow.vel);
+          maxStep = Math.max(maxStep, Math.abs(flow.vel - prev));
+          prev = flow.vel;
+        }
+        var peakIdx = 0;
+        for (var j = 1; j < v.length; j++) if (Math.abs(v[j]) > Math.abs(v[peakIdx])) peakIdx = j;
+        return {
+          noJump: noJump,
+          dirOk: Math.sign(v[peakIdx]) === -dir,
+          rampsUp: peakIdx >= 10,
+          smooth: maxStep < 0.1,
+          settles: Math.abs(v[v.length - 1]) < 0.02
+        };
+      }
+      var a = run(1), b = run(-1);
+      flow.vel = saved.vel; flow.target = saved.target; flow.sway = saved.sway;
+      return [a, b].every(function (r) { return r.noJump && r.dirOk && r.rampsUp && r.smooth && r.settles; });
+    });
+
+    // ---- B8 ----
+    test('B8.1 Skriptstelle erst nach der Antwort sichtbar', function () {
+      var sl = { id: 'q8', type: 'swipe', text: 'T', is_bullshit: false, fix: 'F', sourceRef: 'QUELLE_B8_S7', conceptId: 'c' };
+      var item = { slide: sl, conceptTitle: 'K', resolved: false };
+      var el = createSlideElement(item);
+      var before = el.textContent.indexOf('QUELLE_B8_S7') === -1;
+      renderAfterAnswer(item, el);
+      return before && el.textContent.indexOf('QUELLE_B8_S7') !== -1;
+    });
+    test('B8.2 Keine Demo-Slide behauptet Zeigarnik-Vorteil oder sofortiges Löschen Erledigter', function () {
+      var txt = JSON.stringify(createDemoDeckSource());
+      return !/zeigarnik/i.test(txt) && !/erledigt[^"]{0,80}lösch|lösch[^"]{0,80}erledigt/i.test(txt);
+    });
+
+    // ---- B9 ----
+    test('B9.1 Abrufquote je Woche mit Fallzahl, freier Abruf und Auswahl getrennt', function () {
+      var ts = createEmptyStore();
+      var imp = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true });
+      var cx = imp.deck.concepts[0], cy = imp.deck.concepts[1];
+      var base = new Date(2026, 10, 30, 10, 0, 0).getTime();
+      function att(c, dayOff, type, result, extra) {
+        ts.attempts.push(Object.assign({ id: generateUUID(), conceptId: c.id, slideId: 's', timestamp: base + dayOff * DAY_MS, type: type, result: result, confidence: '' }, extra || {}));
+      }
+      att(cx, 0, 'swipe', 'correct', { pretest: true });
+      att(cx, 3, 'recall', 'correct');
+      att(cx, 3.05, 'swipe', 'wrong');
+      att(cx, 6, 'swipe', 'wrong');
+      att(cy, 0, 'swipe', 'correct');
+      att(cy, 1, 'tap_choice', 'correct');
+      att(cy, 4, 'exam_task', 'correct', { special: 'boss' });
+      var r = computeRecallRate(imp.deck, ts);
+      var nWeeks = r.weeks.reduce(function (s, w) { return s + w.free.n + w.choice.n; }, 0);
+      return r.total.free.n === 1 && r.total.free.correct === 1 && r.total.choice.n === 1 && r.total.choice.correct === 0 &&
+        nWeeks === 2 && /^KW \d+\/\d{4}$/.test(r.weeks[0].label);
+    });
+
+    renderTestResult(resBEl, 'B-Tests', checks);
+    return checks;
+  }
+
+  function runCTests() {
+    var checks = [];
+    var T0 = Date.UTC(2026, 11, 1, 10, 0, 0);
+    function test(label, fn) {
+      try { checks.push({ ok: Boolean(fn()), label: label }); }
+      catch (err) { checks.push({ ok: false, label: label + ' – Fehler: ' + err.message }); }
+    }
+
+    // ---- C1 ----
+    test('C1.1 Aktive Decks mischen sich; A5-Regeln gelten deckübergreifend', function () {
+      var ts = createEmptyStore();
+      var a = importDeckIntoStore(ts, makeSyntheticDeck(4), { activate: true }).deck;
+      var b = importDeckIntoStore(ts, makeSyntheticDeck(4), { activate: true }).deck;
+      ts.conceptStates[b.concepts[2].id] = normalizeConceptState(b.concepts[2].id, { stage: 1, dueAt: T0 - DAY_MS });
+      var sel = new FeedSelector([a, b], ts, { nowFn: function () { return T0; } });
+      var first = sel.next();
+      recordAttemptInStore(ts, { conceptId: first.conceptId, slideId: first.slide.id, type: first.slide.type, result: 'correct', now: T0, sessionId: 'c1' });
+      var served = [first], prev = first.conceptId, noRepeat = true, wrongC = null, wrongAt = -1, retryGap = -1;
+      for (var i = 1; i < 14; i++) {
+        var p = sel.next();
+        if (p.done) break;
+        if (p.conceptId === prev) noRepeat = false;
+        prev = p.conceptId;
+        served.push(p);
+        var r = (i === 1) ? 'wrong' : 'correct';
+        if (wrongC && p.conceptId === wrongC && p.isRetry) retryGap = i - wrongAt - 1;
+        recordAttemptInStore(ts, { conceptId: p.conceptId, slideId: p.slide.id, type: p.slide.type, result: r, pretest: p.isPretest && r === 'correct', now: T0, sessionId: 'c1' });
+        sel.onAnswered(p, r, '');
+        if (i === 1) { wrongC = p.conceptId; wrongAt = i; }
+      }
+      var decksSeen = {};
+      served.forEach(function (p) { decksSeen[p.deckId] = true; });
+      return first.conceptId === b.concepts[2].id && decksSeen[a.id] && decksSeen[b.id] && noRepeat && retryGap >= 3;
+    });
+    test('C1.2 Feed läuft ohne Neustart weiter, sobald wieder etwas fällig ist', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true }).deck;
+      var now = T0;
+      var sel = new FeedSelector(d, ts, { nowFn: function () { return now; }, sessionId: 's1' });
+      var guard = 0, res;
+      while (guard++ < 20) {
+        res = sel.next();
+        if (res.done) break;
+        recordAttemptInStore(ts, { conceptId: res.conceptId, slideId: res.slide.id, type: res.slide.type, result: 'correct', pretest: res.isPretest, now: now, sessionId: 's1' });
+        sel.onAnswered(res, 'correct', '');
+      }
+      var idleAgain = sel.next().done;
+      now = T0 + 2 * DAY_MS;
+      var resumed = sel.next();
+      return res.done && idleAgain && !resumed.done && resumed.sourceCategory === 'due';
+    });
+    test('C1.3 Verschobene Wiederholungen kommen nicht in derselben, aber in der nächsten Sitzung', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true }).deck;
+      var sel = new FeedSelector(d, ts, { nowFn: function () { return T0; }, sessionId: 'sA' });
+      var p1 = sel.next();
+      recordAttemptInStore(ts, { conceptId: p1.conceptId, slideId: p1.slide.id, type: p1.slide.type, result: 'wrong', now: T0, sessionId: 'sA' });
+      sel.scheduleRetry(p1.conceptId, p1.slide.id);
+      var p2 = sel.next();
+      recordAttemptInStore(ts, { conceptId: p2.conceptId, slideId: p2.slide.id, type: p2.slide.type, result: 'correct', now: T0, sessionId: 'sA' });
+      var end = sel.next();
+      var stillIdle = sel.next().done;
+      sel.rollSession('sB');
+      var back = sel.next();
+      return end.done && end.deferredCount === 1 && stillIdle && !back.done && back.conceptId === p1.conceptId;
+    });
+    test('C1.4 Checkpoint statt „Runde durch“ (überswipebar, z. B. „3 Konzepte sitzen neu“)', function () {
+      var html = checkpointHtml({ delta: { newlySolid: 3, stageUps: 1, newLearned: 2, answered: 12, correct: 10 } });
+      var cp = { slide: { id: 'cp', type: 'checkpoint' }, resolved: true, delta: { newlySolid: 0, stageUps: 0, newLearned: 0, answered: 0, correct: 0 } };
+      return /3 Konzepte sitzen neu/.test(html) && !isGateLockedForItem(cp) && CHECKPOINT_EVERY > 0;
+    });
+
+    // ---- C2 ----
+    test('C2.1 Stumm und ohne Vibration: keine Ausgabe, Rückmeldung bleibt sichtbar', function () {
+      var out = Signals.play('correct', { sound: false, vibration: false });
+      var allVisible = ['correct', 'wrong', 'unknown'].every(function (r) { return feedbackFor({}, r, '').title.length > 0; });
+      return !out.sound && !out.vibration && allVisible;
+    });
+    test('C2.2 Unterschiedliche Signale für richtig, falsch und Serie', function () {
+      var s = 0, sigs = [];
+      ['correct', 'correct', 'correct', 'correct', 'correct', 'wrong', 'correct'].forEach(function (r) {
+        var n = nextStreakSignal(s, r);
+        s = n.streak;
+        sigs.push(n.signal);
+      });
+      var P = Signals.PATTERNS;
+      return sigs[4] === 'streak' && sigs[3] === 'correct' && sigs[5] === 'wrong' && sigs[6] === 'correct' &&
+        P.correct.notes.length !== P.streak.notes.length && P.correct.wave !== P.wrong.wave;
+    });
+    test('C2.3 Vibration nur, wo der Browser sie unterstützt', function () {
+      renderSettings();
+      var switchOk = vibrationToggleBtn.disabled === !vibrationSupported;
+      if (vibrationSupported) return switchOk;
+      return switchOk && Signals.play('wrong', { sound: false, vibration: true }).vibration === false;
+    });
+
+    // ---- C3 ----
+    test('C3.1 Sonder-Slides verdrängen nie Fälliges', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(12), { activate: true }).deck;
+      d.concepts.forEach(function (c, i) {
+        ts.conceptStates[c.id] = normalizeConceptState(c.id, { stage: 1 + (i % 3), dueAt: i < 8 ? T0 - DAY_MS : T0 + 5 * DAY_MS, lastProgressAt: T0 - 4 * DAY_MS });
+      });
+      var sel = new FeedSelector(d, ts, { nowFn: function () { return T0; }, rngFn: function () { return 0; }, specials: true });
+      var violated = false, specials = 0;
+      for (var i = 0; i < 30; i++) {
+        var dueWaiting = d.concepts.some(function (c) {
+          return c.id !== sel.lastConceptId && !sel._isConceptInRetries(c.id) && sel._isDueForSession(ensureConceptState(ts, c.id), T0);
+        });
+        var p = sel.next();
+        if (p.done) break;
+        if (p.special) { specials++; if (dueWaiting) violated = true; }
+        recordAttemptInStore(ts, { conceptId: p.conceptId, slideId: p.slide.id, type: p.slide.type, result: 'correct', special: p.special, now: T0, sessionId: 'c3' });
+        sel.onAnswered(p, 'correct', '');
+      }
+      return !violated && specials >= 1;
+    });
+    test('C3.2 Plot-Twist löst die Falschaussage sofort nach der Antwort auf', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, createDemoDeckSource(), { activate: true }).deck;
+      d.concepts.forEach(function (c) { ts.conceptStates[c.id] = normalizeConceptState(c.id, { stage: 2, dueAt: T0 + DAY_MS }); });
+      var picks = [0.4, 0.0, 0.0, 0.0];
+      var k = 0;
+      var sel = new FeedSelector(d, ts, { nowFn: function () { return T0; }, rngFn: function () { return picks[(k++) % picks.length]; } });
+      var tw = sel._makeSpecial(T0);
+      var el = createSlideElement(tw);
+      var before = el.textContent.indexOf('Plot-Twist aufgelöst') === -1;
+      renderAfterAnswer(tw, el);
+      return tw.special === 'twist' && tw.slide.is_bullshit === true && before && el.textContent.indexOf('Plot-Twist aufgelöst') !== -1 && el.textContent.indexOf(tw.slide.fix.slice(0, 20)) !== -1;
+    });
+    test('C3.3 Boss-Frage und Querbezug; Sonder-Slides ändern den Lernplan nicht', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, createDemoDeckSource(), { activate: true }).deck;
+      d.concepts.forEach(function (c) { ts.conceptStates[c.id] = normalizeConceptState(c.id, { stage: 2, dueAt: T0 + DAY_MS }); });
+      var kinds = {};
+      [0.0, 0.99].forEach(function (v) {
+        var sel = new FeedSelector(d, ts, { nowFn: function () { return T0; }, rngFn: function () { return v; } });
+        var sp = sel._makeSpecial(T0);
+        if (sp) kinds[sp.special] = sp;
+      });
+      var boss = kinds.boss, cross = kinds.cross;
+      var before = JSON.stringify(ts.conceptStates[boss.conceptId]);
+      recordAttemptInStore(ts, { conceptId: boss.conceptId, slideId: boss.slide.id, type: boss.slide.type, result: 'wrong', special: 'boss', now: T0, sessionId: 'c3b' });
+      var unchanged = JSON.stringify(ts.conceptStates[boss.conceptId]) === before;
+      return boss && SELF_RATED_TYPES[boss.slide.type] && cross && cross.slide.options.length >= 2 &&
+        cross.displayOptions[cross.displayCorrectIndex] === cross.conceptTitle && unchanged;
+    });
+
+    // ---- C4 ----
+    test('C4.1 Rechts = Stimmt, links = Bullshit – Wischen, Buttons, Randleuchten, Pfeiltasten', function () {
+      var swipeOk = swipeDirIsBullshit(1) === false && swipeDirIsBullshit(-1) === true;
+      var keysOk = swipeDirIsBullshit(keyToSwipeDir('ArrowRight')) === false && swipeDirIsBullshit(keyToSwipeDir('ArrowLeft')) === true;
+      var el = createSlideElement({ slide: { id: 'c4', type: 'swipe', text: 'T', is_bullshit: false, conceptId: 'c' }, conceptTitle: 'K' });
+      var btns = el.querySelectorAll('[data-action="swipe"]');
+      var buttonsOk = btns.length === 2 && btns[0].dataset.pick === 'bullshit' && btns[1].dataset.pick === 'true' &&
+        btns[0].textContent === 'Bullshit' && btns[1].textContent === 'Stimmt';
+      var rightGlow = getComputedStyle(glowElForDir(1)).backgroundImage;
+      var leftGlow = getComputedStyle(glowElForDir(-1)).backgroundImage;
+      var glowOk = glowElForDir(1) === edgeGlowRightEl && /16,\s*185,\s*129/.test(rightGlow) && /255,\s*107,\s*74/.test(leftGlow);
+      var hintOk = /← Bullshit.*Stimmt →/.test(el.querySelector('.swipe-hint').textContent);
+      return swipeOk && keysOk && buttonsOk && glowOk && hintOk;
+    });
+
+    // ---- v8: Wischen auf Text & Mitlesen ----
+    test('v8.1 Wischen auf Text: Text-Zone überlässt Gesten dem Feed (touch-action: none)', function () {
+      var probe = document.createElement('section');
+      probe.className = 'feed-slide';
+      probe.style.position = 'absolute';
+      probe.style.visibility = 'hidden';
+      probe.innerHTML = '<div class="slide-inner"><p class="slide-headline">Text</p></div>';
+      feedTrackEl.appendChild(probe);
+      var ta = getComputedStyle(probe.querySelector('.slide-inner')).touchAction;
+      var tb = getComputedStyle(probe.querySelector('.slide-headline')).touchAction;
+      feedTrackEl.removeChild(probe);
+      return ta === 'none' && tb === 'none';
+    });
+    test('v8.2 Mitlesen zerlegt Text in Wörter, ohne Inhalt oder Hervorhebungen zu verändern', function () {
+      var p = document.createElement('p');
+      p.innerHTML = formatBold('Ein **modulares Baukastensystem** für Prozesse.');
+      var before = p.textContent;
+      wrapWords(p);
+      var words = p.querySelectorAll('.rw');
+      var err = document.createElement('p');
+      err.innerHTML = buildTapErrorHtml('Der Hund bellt.', 'Hund', 1);
+      wrapWords(err);
+      return p.textContent === before && words.length === 5 && p.querySelectorAll('.hl .rw').length === 2 &&
+        err.querySelectorAll('.error-word.rw').length === 3 && wrapWords(p) === false;
+    });
+    test('v8.3 Sprechtempo: lange Wörter länger, Pausen an Satzzeichen', function () {
+      return wordDuration('Baukastensystem') > wordDuration('und') && wordDuration('und') >= 260 &&
+        wordDuration('Prozesse.') > wordDuration('Prozesse') && wordDuration('Netze,') > wordDuration('Netze') &&
+        wordDuration('Systeme.') > wordDuration('Systeme,');
+    });
+    test('v8.4 Hervorhebung läuft Wort für Wort und endet sauber (abschaltbar)', function () {
+      if (reducedMotion) return true;
+      var savedReading = settings.reading;
+      settings.reading = true;
+      var el = createSlideElement({ slide: { id: 'rd', type: 'info', text: 'Eins zwei drei.', conceptId: 'c' }, conceptTitle: 'K', resolved: true });
+      startReading(el, READ_SELECTORS, 0);
+      var ws = el.querySelectorAll('.slide-headline .rw');
+      var running = ws[0].classList.contains('rw-now') && ws[1].classList.contains('rw-wait') && ws[2].classList.contains('rw-wait');
+      finishReading();
+      var done = el.querySelectorAll('.rw-wait, .rw-now').length === 0;
+      settings.reading = false;
+      var el2 = createSlideElement({ slide: { id: 'rd2', type: 'info', text: 'Eins zwei.', conceptId: 'c' }, conceptTitle: 'K', resolved: true });
+      prepareSlideReading(el2);
+      var off = el2.querySelectorAll('.rw-wait').length === 0;
+      settings.reading = savedReading;
+      Reader.sectionEl = null;
+      readCurrentSlide();
+      return running && done && off;
+    });
+
+    test('v8.5 Lesetempo-Regler: vier Stufen, Faktor wirkt auf jedes Wort, Wahl wird gespeichert', function () {
+      var saved = settings.readingSpeed;
+      var slow = wordDuration('Baukastensystem', 0.75), normal = wordDuration('Baukastensystem', 1), fast = wordDuration('Baukastensystem', 1.7);
+      settings.readingSpeed = 1.35;
+      var viaSetting = wordDuration('Baukastensystem') === wordDuration('Baukastensystem', 1.35);
+      renderSettings();
+      var uiOk = readingSpeedInputEl.value === '2' && /Schnell/.test(readingSpeedLabelEl.textContent) && /220 Wörter/.test(readingSpeedLabelEl.textContent);
+      settings.readingSpeed = saved;
+      renderSettings();
+      return slow > normal && normal > fast && Math.abs(normal / fast - 1.7) < 0.02 && viaSetting && uiOk && READING_SPEEDS.length === 4;
+    });
+
+    renderTestResult(resCEl, 'C-Tests', checks);
+    return checks;
+  }
+
+  runA1Btn.addEventListener('click', runA1Tests);
+  runA2Btn.addEventListener('click', runA2Tests);
+  runA3Btn.addEventListener('click', runA3Tests);
+  runA4Btn.addEventListener('click', runA4Tests);
+  runA5Btn.addEventListener('click', runA5Tests);
+  runBBtn.addEventListener('click', runBTests);
+  runCBtn.addEventListener('click', runCTests);
+  runAllTestsBtn.addEventListener('click', function () {
+    runA1Tests();
+    runA2Tests();
+    runA3Tests();
+    runA4Tests();
+    runA5Tests();
+    runBTests();
+    runCTests();
+  });
+
+  // =========================================================================
+  // 15. SAFE BOOTSTRAP & RECOVERY
+  // =========================================================================
+  fatalResetBtn.addEventListener('click', function () {
+    SafeStorage.removeItem(STORE_KEY);
+    fatalBannerEl.classList.remove('is-visible');
+    store = createEmptyStore();
+    importDeckIntoStore(store, createDemoDeckSource(), { activate: true });
+    saveStore(store, STORE_KEY);
+    buildFeed('feed', false);
+    showToast('Demo-Deck wiederhergestellt');
+  });
+
+  function boot() {
+    try {
+      resizeBokeh();
+      drawBokehFrame();
+      initializeStore();
+      buildFeed('feed', false);
+      // Themenfarbe sofort setzen; nur die Ordnung des Nebels baut sich sichtbar auf
+      bg.hue = bg.targetHue;
+      if (migratedOnBoot) showToast('Alte Daten übernommen – Decks findest du über das +');
+    } catch (err) {
+      fatalMsgEl.textContent = 'Startfehler: ' + (err && err.message ? err.message : 'Unbekannter Fehler');
+      fatalBannerEl.classList.add('is-visible');
+    }
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();
