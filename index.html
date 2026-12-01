@@ -2,7 +2,10 @@
 <html lang="de">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <!-- Nur eigene Dateien laden/ausführen. 'unsafe-inline' bei Styles nur für style-Attribute im Markup. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>BrainFeed</title>
   <meta name="theme-color" content="#06070d" />
   <meta name="color-scheme" content="dark" />
@@ -118,16 +121,58 @@
           </div>
         </div>
         <div id="commentsList" class="comments-list scrollable"></div>
+        <div id="commentEditBar" class="comment-edit-bar" hidden>
+          <span>Kommentar bearbeiten</span>
+          <button id="commentEditCancelBtn" type="button" class="comment-edit-cancel">Abbrechen</button>
+        </div>
         <form id="commentForm" class="comment-form">
-          <input id="commentInput" class="comment-input" type="text" autocomplete="off" placeholder="Eigene Eselsbrücke oder 1-Satz-Notiz..." />
-          <button type="submit" class="send-btn" aria-label="Notiz speichern">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <input id="commentInput" class="comment-input" type="text" autocomplete="off" enterkeyhint="send" placeholder="Eigene Eselsbrücke oder 1-Satz-Notiz..." />
+          <button id="commentSendBtn" type="submit" class="send-btn" aria-label="Notiz senden">
+            <svg class="send-icon-plane" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
               <line x1="22" y1="2" x2="11" y2="13"></line>
               <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+            </svg>
+            <svg class="send-icon-check" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="5 12.5 10 17.5 19 7"></polyline>
             </svg>
           </button>
         </form>
       </section>
+    </div>
+
+    <!-- Z-45: Aktionen bei langem Druck auf eine Slide (D) -->
+    <div id="slideActionsOverlay" class="drawer-overlay is-hidden" role="dialog" aria-modal="true" aria-label="Slide-Aktionen">
+      <section class="drawer-sheet actions-sheet">
+        <div class="drawer-handle-area">
+          <div class="drawer-bar"></div>
+          <div id="slideActionsTitle" class="drawer-title actions-title"></div>
+        </div>
+        <div id="slideActionsList" class="actions-list"></div>
+      </section>
+    </div>
+
+    <!-- Z-55: Karten-Editor im Feed-Look (A + D) -->
+    <div id="editorOverlay" class="editor-overlay is-hidden" role="dialog" aria-modal="true" aria-label="Karte bearbeiten">
+      <div id="editorScroll" class="editor-scroll scrollable">
+        <div id="editorCard" class="editor-card"></div>
+      </div>
+      <div class="editor-bar">
+        <button id="editorCancelBtn" type="button" class="pill-btn">Abbrechen</button>
+        <button id="editorSaveNextBtn" type="button" class="pill-btn">Speichern &amp; nächste</button>
+        <button id="editorSaveBtn" type="button" class="pill-btn pill-btn-accent">Speichern</button>
+      </div>
+      <!-- Schreibfeld über der Tastatur: dahinter wird alles abgedunkelt -->
+      <div id="composer" class="composer is-hidden">
+        <div class="composer-backdrop"></div>
+        <div class="composer-sheet" role="group" aria-label="Feld bearbeiten">
+          <div class="composer-head"><span id="composerLabel"></span><span id="composerStep"></span></div>
+          <textarea id="composerInput" class="composer-input" rows="1" autocomplete="off" autocapitalize="sentences"></textarea>
+          <div class="composer-actions">
+            <button id="composerDoneBtn" type="button" class="pill-btn">Fertig</button>
+            <button id="composerNextBtn" type="button" class="pill-btn pill-btn-accent">Weiter ›</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- Z-50: Main 3-Tab Modal (closed = .is-hidden) -->
@@ -151,12 +196,14 @@
 
         <!-- TAB 1: MEINE DECKS -->
         <div id="panelDecks" class="modal-panel is-active scrollable">
-          <p class="panel-hint">Tippe ein Deck an, um seine Details zu sehen. Der Schalter „Im Feed“ legt fest, welche Decks sich im Feed mischen.</p>
+          <p class="panel-hint">Tippe ein Deck oder eine Sammlung an, um Details zu sehen. „Im Feed“ legt fest, was sich im Feed mischt – auch für ganze Sammlungen.</p>
           <div id="decksList" class="decks-list"></div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-            <button id="addDemoBtn" type="button" class="ui-btn ui-btn-secondary">+ Demo-Deck</button>
+          <div class="deck-actions">
+            <button id="addCardBtn" type="button" class="ui-btn ui-btn-primary">+ Karte</button>
             <button id="goToImportBtn" type="button" class="ui-btn ui-btn-primary">+ Stoff laden</button>
+            <button id="addCollectionBtn" type="button" class="ui-btn ui-btn-secondary">+ Sammlung</button>
+            <button id="addDemoBtn" type="button" class="ui-btn ui-btn-secondary">+ Demo-Deck</button>
           </div>
 
           <div id="deckDetail" class="panel-section"></div>
@@ -214,20 +261,34 @@
               <input id="newDeckTitleInput" class="field-input" type="text" placeholder="z. B. Verwaltungsrecht – Kap. 1" />
             </div>
 
+            <div id="newDeckCollectionWrap" class="field-group">
+              <label for="newDeckCollectionSelect" class="field-label">In Sammlung</label>
+              <select id="newDeckCollectionSelect" class="field-select"></select>
+            </div>
+
             <pre id="promptPreview" class="prompt-preview scrollable"></pre>
 
             <div class="field-group">
               <div class="field-row">
                 <label for="step2Input" class="field-label">JSON-Antwort der KI</label>
-                <button id="loadStep2ExampleBtn" type="button" class="link-btn">Beispiel-Slides laden</button>
+                <button id="loadStep2ExampleBtn" type="button" class="link-btn">Beispiel laden</button>
               </div>
-              <textarea id="step2Input" class="field-textarea" spellcheck="false" placeholder='{"title":"...","concepts":[{"id":"c1","title":"...","slides":[...]}]}'></textarea>
+              <div class="import-tools">
+                <button id="pasteJsonBtn" type="button" class="ui-btn ui-btn-secondary">Einfügen</button>
+                <button id="appendJsonBtn" type="button" class="ui-btn ui-btn-secondary">Fortsetzung anhängen</button>
+                <button id="fileJsonBtn" type="button" class="ui-btn ui-btn-secondary">Datei wählen</button>
+                <button id="clearJsonBtn" type="button" class="ui-btn ui-btn-secondary">Leeren</button>
+                <input id="fileJsonInput" type="file" accept=".json,.txt,application/json,text/plain" hidden />
+              </div>
+              <textarea id="step2Input" class="field-textarea json-input" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="soft" placeholder='JSON hier einfügen – oder eine .json/.txt-Datei hierher ziehen bzw. „Datei wählen“.'></textarea>
+              <div id="jsonStatus" class="json-status" aria-live="polite"></div>
             </div>
 
             <div id="step2ErrorBox" class="error-box">
               <div id="step2ErrorTitle" style="font-size:12px;font-weight:800;color:#ffd0c4;">Import abgelehnt:</div>
               <ul id="step2ErrorList" class="error-list scrollable"></ul>
               <button id="copyFixPromptBtn" type="button" class="ui-btn ui-btn-coral">Korrektur-Prompt kopieren</button>
+              <button id="copyNextPromptBtn" type="button" class="ui-btn ui-btn-secondary" hidden>„Weiter“-Nachricht für die KI kopieren</button>
             </div>
 
             <button id="importSlidesBtn" type="button" class="ui-btn ui-btn-primary">Prüfen &amp; Importieren</button>
