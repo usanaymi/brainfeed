@@ -19,7 +19,7 @@
   <link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192" />
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="css/styles.css" />
+  <link rel="stylesheet" href="css/styles.css?v=9-5" />
 </head>
 <body>
   <div id="app">
@@ -141,7 +141,7 @@
     </div>
 
     <!-- Z-45: Aktionen bei langem Druck auf eine Slide (D) -->
-    <div id="slideActionsOverlay" class="drawer-overlay is-hidden" role="dialog" aria-modal="true" aria-label="Slide-Aktionen">
+    <div id="slideActionsOverlay" class="drawer-overlay is-hidden" hidden role="dialog" aria-modal="true" aria-label="Slide-Aktionen">
       <section class="drawer-sheet actions-sheet">
         <div class="drawer-handle-area">
           <div class="drawer-bar"></div>
@@ -152,7 +152,7 @@
     </div>
 
     <!-- Z-55: Karten-Editor im Feed-Look (A + D) -->
-    <div id="editorOverlay" class="editor-overlay is-hidden" role="dialog" aria-modal="true" aria-label="Karte bearbeiten">
+    <div id="editorOverlay" class="editor-overlay is-hidden" hidden role="dialog" aria-modal="true" aria-label="Karte bearbeiten">
       <div id="editorScroll" class="editor-scroll scrollable">
         <div id="editorCard" class="editor-card"></div>
       </div>
@@ -162,7 +162,7 @@
         <button id="editorSaveBtn" type="button" class="pill-btn pill-btn-accent">Speichern</button>
       </div>
       <!-- Schreibfeld über der Tastatur: dahinter wird alles abgedunkelt -->
-      <div id="composer" class="composer is-hidden">
+      <div id="composer" class="composer is-hidden" hidden>
         <div class="composer-backdrop"></div>
         <div class="composer-sheet" role="group" aria-label="Feld bearbeiten">
           <div class="composer-head"><span id="composerLabel"></span><span id="composerStep"></span></div>
@@ -367,7 +367,7 @@
     </div>
   </div>
 
-  <script src="js/app.js"></script>
-  <script src="js/pwa.js" defer></script>
+  <script src="js/app.js?v=9-5"></script>
+  <script src="js/pwa.js?v=9-5" defer></script>
 </body>
 </html>

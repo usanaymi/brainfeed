@@ -1,7 +1,7 @@
 /* BrainFeed Service Worker – macht die App offline nutzbar.
  * Strategie: Netz zuerst (neue Versionen kommen sofort an), bei fehlendem Netz der Cache.
  * Nach einem Update CACHE_VERSION erhöhen, damit alte Dateien aufgeräumt werden. */
-const CACHE_VERSION = 'brainfeed-v9-4';
+const CACHE_VERSION = 'brainfeed-v9-5';
 const APP_SHELL = [
   './',
   './index.html',
@@ -20,7 +20,7 @@ const APP_SHELL = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_VERSION)
-      .then((cache) => cache.addAll(APP_SHELL))
+      .then((cache) => cache.addAll(APP_SHELL.map((u) => new Request(u, { cache: 'reload' }))))
       .then(() => self.skipWaiting())
   );
 });
@@ -39,8 +39,13 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
+  // Immer beim Server nachfragen (no-cache): sonst kann der Browser eine alte CSS-Datei
+  // aus seinem Zwischenspeicher mit einer neuen index.html mischen.
+  const fresh = req.mode === 'navigate'
+    ? fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' })
+    : fetch(req, { cache: 'no-cache' });
   event.respondWith(
-    fetch(req)
+    fresh
       .then((res) => {
         if (res && res.ok) {
           const copy = res.clone();
