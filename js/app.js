@@ -5130,6 +5130,7 @@
     composerInputEl.setAttribute('enterkeyhint', def.multiline ? 'enter' : (isLast ? 'done' : 'next'));
     composerNextBtn.textContent = isLast ? 'Fertig' : 'Weiter ›';
     syncKeyboardOffset();
+    composerEl.hidden = false;
     composerEl.classList.remove('is-hidden');
     void composerEl.offsetWidth;
     composerEl.classList.add('is-open');
@@ -5145,6 +5146,7 @@
     composerEl.classList.remove('is-open');
     composerInputEl.blur();
     composerEl.classList.add('is-hidden');
+    composerEl.hidden = true;
     markActiveSlot();
   }
 
@@ -5206,11 +5208,13 @@
     if (editorState.mode === 'slide' && editorState.slide.type === 'swipe') editorState.truthBullshit = Boolean(editorState.slide.is_bullshit);
     composerKey = null;
     composerEl.classList.add('is-hidden');
+    composerEl.hidden = true;
     composerEl.classList.remove('is-open');
     renderEditor();
     clearTimeout(editorCloseTimer);
     isEditorOpen = true;
     finishReading();
+    editorOverlayEl.hidden = false;
     editorOverlayEl.classList.remove('is-hidden');
     void editorOverlayEl.offsetWidth;
     editorOverlayEl.classList.add('is-open');
@@ -5227,7 +5231,9 @@
     if (active && editorOverlayEl.contains(active)) active.blur();
     editorOverlayEl.classList.remove('is-open');
     clearTimeout(editorCloseTimer);
-    editorCloseTimer = setTimeout(function () { if (!isEditorOpen) editorOverlayEl.classList.add('is-hidden'); }, reducedMotion ? 0 : 280);
+    editorCloseTimer = setTimeout(function () {
+      if (!isEditorOpen) { editorOverlayEl.classList.add('is-hidden'); editorOverlayEl.hidden = true; }
+    }, reducedMotion ? 0 : 280);
     editorState = null;
   }
 
@@ -5440,6 +5446,7 @@
     renderSlideActions();
     clearTimeout(actionsCloseTimer);
     isActionsOpen = true;
+    actionsOverlayEl.hidden = false;
     actionsOverlayEl.classList.remove('is-hidden');
     void actionsOverlayEl.offsetWidth;
     actionsOverlayEl.classList.add('is-open');
@@ -5451,7 +5458,9 @@
     isActionsOpen = false;
     actionsOverlayEl.classList.remove('is-open');
     clearTimeout(actionsCloseTimer);
-    actionsCloseTimer = setTimeout(function () { if (!isActionsOpen) actionsOverlayEl.classList.add('is-hidden'); }, reducedMotion ? 0 : 400);
+    actionsCloseTimer = setTimeout(function () {
+      if (!isActionsOpen) { actionsOverlayEl.classList.add('is-hidden'); actionsOverlayEl.hidden = true; }
+    }, reducedMotion ? 0 : 400);
   }
 
   actionsOverlayEl.addEventListener('click', function (e) {
@@ -7630,6 +7639,14 @@
       return keyboardOffset(812, 500, 0) === 312 && keyboardOffset(812, 500, 100) === 212 &&
         keyboardOffset(812, 812, 0) === 0 && keyboardOffset(500, 500, 0) === 0 &&
         /interactive-widget=resizes-content/.test(document.querySelector('meta[name="viewport"]').content);
+    });
+
+    test('v9.12 Updates: CSS und JS mit derselben Versionskennung (kein Mischmasch alt/neu)', function () {
+      var css = document.querySelector('link[rel="stylesheet"]').getAttribute('href');
+      var js = document.querySelector('script[src*="app.js"]').getAttribute('src');
+      var pwa = document.querySelector('script[src*="pwa.js"]').getAttribute('src');
+      var v = (css.match(/\?v=([\w.-]+)$/) || [])[1];
+      return Boolean(v) && js === 'js/app.js?v=' + v && pwa === 'js/pwa.js?v=' + v;
     });
 
     renderTestResult(resCEl, 'C-Tests', checks);
