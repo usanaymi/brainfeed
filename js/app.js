@@ -3799,7 +3799,7 @@
     if (!btn) return;
 
     if (btn.id === 'backToFeedBtn') {
-      buildFeed('feed', false);
+      returnToFeed();
       return;
     }
 
@@ -3988,8 +3988,68 @@
     return items;
   }
 
+  // v10: Wer kurz in Hä?/Gespeichert schaut, findet den Feed danach genau so wieder (Karte, Zähler, Wiederholungen)
+  var feedStash = null;
+
+  function stashFeed() {
+    var nodes = [];
+    while (feedTrackEl.firstChild) nodes.push(feedTrackEl.removeChild(feedTrackEl.firstChild));
+    feedStash = {
+      items: feedItems, nodes: nodes, index: currentIndex, selector: feedSelector,
+      sessionId: currentSessionId, sessionStats: sessionStats, checkpointBase: checkpointBase,
+      sinceCheckpoint: sinceCheckpoint, checkpointProgress: checkpointProgress,
+      sessionProgressStart: sessionProgressStart, dayDoneShown: dayDoneShown, streak: streak, feedIdle: feedIdle
+    };
+  }
+
+  function syncModeTabs() {
+    var modeBtns = document.querySelectorAll('.mode-tab');
+    for (var m = 0; m < modeBtns.length; m++) {
+      modeBtns[m].classList.toggle('is-active', modeBtns[m].dataset.mode === currentMode);
+    }
+  }
+
+  /** Zurück in den Feed: gemerkten Stand wiederherstellen, sonst neu aufbauen. */
+  function returnToFeed() {
+    if (currentMode === 'feed') return false;
+    var st = feedStash;
+    if (!st || feedDirty) { buildFeed('feed', false); return false; }
+    feedStash = null;
+    currentMode = 'feed';
+    scheduleHistorySync();
+    syncModeTabs();
+    finishReading();
+    feedItems = st.items;
+    feedTrackEl.innerHTML = '';
+    st.nodes.forEach(function (n) { feedTrackEl.appendChild(n); });
+    currentIndex = st.index;
+    feedSelector = st.selector;
+    currentSessionId = st.sessionId;
+    sessionStats = st.sessionStats;
+    checkpointBase = st.checkpointBase;
+    sinceCheckpoint = st.sinceCheckpoint;
+    checkpointProgress = st.checkpointProgress;
+    sessionProgressStart = st.sessionProgressStart;
+    dayDoneShown = st.dayDoneShown;
+    streak = st.streak;
+    feedIdle = st.feedIdle;
+    var decks = getFeedDecks();
+    deckPillTitleEl.textContent = decks.length ? feedDeckLabel(decks) : 'BrainFeed';
+    actionRailEl.classList.remove('is-hidden');
+    syncSlideHeights();
+    var curr = feedItems[currentIndex];
+    if (curr && curr.deckId) setBackgroundForItem(curr);
+    updateModeBadges();
+    syncActionRail();
+    updateProgressBar();
+    return true;
+  }
+
   function buildFeed(mode, freePractice) {
-    currentMode = mode || 'feed';
+    var nextMode = mode || 'feed';
+    if (currentMode === 'feed' && nextMode !== 'feed' && feedSelector && feedItems.length && !feedDirty) stashFeed();
+    else if (nextMode === 'feed' || feedDirty) feedStash = null;
+    currentMode = nextMode;
     scheduleHistorySync();
     currentSessionId = newSessionId();
     lastActivityAt = Date.now();
@@ -3997,10 +4057,7 @@
     var decks = getFeedDecks();
     deckPillTitleEl.textContent = decks.length ? feedDeckLabel(decks) : 'BrainFeed';
 
-    var modeBtns = document.querySelectorAll('.mode-tab');
-    for (var m = 0; m < modeBtns.length; m++) {
-      modeBtns[m].classList.toggle('is-active', modeBtns[m].dataset.mode === currentMode);
-    }
+    syncModeTabs();
 
     feedItems = [];
     feedTrackEl.innerHTML = '';
@@ -4041,8 +4098,8 @@
       emptySec.style.height = getSlideHeight() + 'px';
       var title = currentMode === 'huh' ? 'Alles klar bisher' : 'Merkliste ist leer';
       var copy = currentMode === 'huh'
-        ? 'Doppeltippe irgendwo auf eine Slide oder tippe rechts auf „Hä?“, um unsichere Konzepte zu sammeln.'
-        : 'Tippe rechts auf das Lesezeichen, um wichtige Konzepte für später zu merken.';
+        ? 'Doppeltippe auf eine Karte oder tippe rechts auf „Hä?“, um Karten zu sammeln, die du nicht verstanden hast.'
+        : 'Tippe rechts auf das Lesezeichen, um wichtige Karten für später zu merken.';
       emptySec.innerHTML =
         '<div class="slide-inner">' +
           '<h2 class="slide-headline" style="font-size:1.45rem;">' + escapeHtml(title) + '</h2>' +
@@ -4359,6 +4416,8 @@
       var now = Date.now();
       if (now - lastTapTime <= 340 && Math.hypot(tapX - lastTapX, tapY - lastTapY) <= 72) {
         triggerDoubleTapHuh(tapX, tapY);
+        lastTapTime = 0;
+        return;
       }
       lastTapTime = now;
       lastTapX = tapX;
@@ -4536,8 +4595,8 @@
     updateModeBadges();
     if (huhOn) showToast('Als „Hä?“ markiert – kommt später nochmal');
     else {
+      // Im Hä?-Tab bleibt die Karte stehen (kein Sprung an den Anfang); beim nächsten Öffnen ist sie weg
       showToast('„Hä?“ entfernt');
-      if (currentMode === 'huh') buildFeed('huh', false);
     }
   });
 
@@ -4553,12 +4612,14 @@
     if (savedOn) showToast('Karte gemerkt');
     else {
       showToast('Aus Merken entfernt');
-      if (currentMode === 'saved') buildFeed('saved', false);
     }
   });
 
   document.querySelectorAll('.mode-tab').forEach(function (tab) {
-    tab.addEventListener('click', function () { buildFeed(tab.dataset.mode, false); });
+    tab.addEventListener('click', function () {
+      if (tab.dataset.mode === 'feed') returnToFeed();
+      else buildFeed(tab.dataset.mode, false);
+    });
   });
 
   // ---- Kommentare (v9): weich ein-/ausklappen, Senden mit Animation, Tastatur bleibt offen, Bearbeiten ----
@@ -5877,7 +5938,7 @@
     if (isActionsOpen) { closeSlideActions(); return true; }
     if (isCommentsOpen) { closeComments(); return true; }
     if (isModalOpen) { closeModal(); return true; }
-    if (currentMode !== 'feed') { buildFeed('feed', false); return true; }
+    if (currentMode !== 'feed') { returnToFeed(); return true; }
     return false;
   }
 
@@ -8125,6 +8186,47 @@
       }
       return { ts: ts, d: d };
     }
+    test('v10.14 Hä?-Tab und zurück: Feed bleibt auf derselben Karte, Zähler und Wiederholungen bleiben', function () {
+      if (currentMode !== 'feed') returnToFeed();
+      if (!feedSelector || !feedItems.length || feedDirty) buildFeed('feed', false);
+      var items = feedItems, idx = currentIndex, sel = feedSelector, sid = currentSessionId, stats = sessionStats;
+      var node = feedTrackEl.children[idx];
+      buildFeed('huh', false);
+      var inTab = currentMode === 'huh' && feedItems !== items;
+      var back = returnToFeed();
+      var ok = inTab && back && currentMode === 'feed' && feedItems === items && currentIndex === idx && feedSelector === sel &&
+        currentSessionId === sid && sessionStats === stats && feedTrackEl.children[idx] === node;
+      // Tab „Feed“ im Feed baut nichts neu auf
+      document.querySelector('.mode-tab[data-mode="feed"]').click();
+      return ok && feedSelector === sel && feedItems === items;
+    });
+    test('v10.15 Hä? im Tab entfernen: Karte bleibt stehen, kein Sprung an den Anfang', function () {
+      if (currentMode !== 'feed') returnToFeed();
+      var content = feedItems.filter(isContentItem);
+      if (content.length < 1) return false;
+      var a = content[0], b = content[content.length - 1];
+      var stA = ensureConceptState(store, a.conceptId), stB = ensureConceptState(store, b.conceptId);
+      var hadA = isSlideMarked(stA, 'huh', a.slide.id), hadB = isSlideMarked(stB, 'huh', b.slide.id);
+      setSlideMark(stA, 'huh', a.slide.id, true);
+      setSlideMark(stB, 'huh', b.slide.id, true);
+      buildFeed('huh', false);
+      var pos = -1;
+      for (var i = 0; i < feedItems.length; i++) if (feedItems[i].slide.id === b.slide.id) pos = i;
+      if (pos < 0) return false;
+      snapToIndex(pos, false);
+      var count = feedItems.length;
+      railHuhBtn.click();
+      var ok = currentMode === 'huh' && currentIndex === pos && feedItems.length === count &&
+        !isSlideMarked(ensureConceptState(store, b.conceptId), 'huh', b.slide.id) && !railHuhBtn.classList.contains('is-huh-active');
+      buildFeed('huh', false);
+      var gone = feedItems.every(function (it) { return it.slide.id !== b.slide.id; });
+      setSlideMark(ensureConceptState(store, a.conceptId), 'huh', a.slide.id, hadA);
+      setSlideMark(ensureConceptState(store, b.conceptId), 'huh', b.slide.id, hadB);
+      saveStore(store, STORE_KEY);
+      returnToFeed();
+      updateModeBadges();
+      return ok && gone && currentMode === 'feed';
+    });
     test('v10.6 Kaltstart: mit Aufwärmer ist Karte 1 bzw. 2 eine leichte Frage aus einem sitzenden Thema', function () {
       var ok = true;
       [1, 2].forEach(function (at) {
