@@ -1,6 +1,6 @@
 # BrainFeed
 
-**Lernen wie im Feed – aber so, dass es in der Prüfung auch sitzt.**
+**Lernen wie im Feed ABER so, dass es in der Prüfung auch sitzt.**
 
 BrainFeed verpackt deinen Prüfungsstoff in kurze Slides, durch die du wischst wie durch einen Social-Media-Feed. Der Unterschied: Hinter dem Feed steckt Lernpsychologie. Statt endlos Neues zu zeigen, fragt BrainFeed dich ab, wiederholt mit wachsendem Abstand und zeigt ehrlich, was wirklich sitzt.
 
