@@ -1515,3 +1515,64 @@ html, body, button, input, textarea, select { font-family: 'Inter', system-ui, -
 }
 .composer-actions { display: grid; grid-template-columns: 1fr 1.4fr; gap: 10px; }
 .composer-actions .pill-btn { min-height: 46px; max-width: none; }
+
+/* =========================================================================
+   v10 · CHECKPOINT-BELOHNUNG & SPRECHBLASEN
+   ========================================================================= */
+.cp-reward { width: 100%; max-width: 320px; display: flex; flex-direction: column; align-items: center; gap: 10px; margin: 2px 0 4px; }
+.cp-reward .progress-stack { width: 100%; height: 10px; margin-top: 0; }
+.cp-reward .progress-stack > span { transition: width 0.95s cubic-bezier(0.22, 1, 0.36, 1); }
+.cp-gain {
+  font-size: 16px; font-weight: 800; letter-spacing: -0.01em; color: #6ee7b7;
+  opacity: 0; transform: translate3d(0, 6px, 0) scale(0.96);
+  transition: opacity 0.4s ease 0.45s, transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) 0.45s;
+}
+.is-celebrated .cp-gain { opacity: 1; transform: none; }
+.is-celebrated .checkpoint-big { animation: cpPop 0.55s cubic-bezier(0.34, 1.56, 0.64, 1); }
+@keyframes cpPop {
+  0% { transform: scale(0.97); }
+  55% { transform: scale(1.04); }
+  100% { transform: scale(1); }
+}
+
+/* Eigene Kommentare: Sprechblase mit Luft, Aktionen erst auf Wunsch */
+.comments-list { gap: 14px; padding: 16px 18px 18px; }
+.comment-row.is-own .comment-content { display: flex; flex-direction: column; gap: 8px; }
+.comment-bubble {
+  padding: 10px 12px 11px 14px; border-radius: 4px 16px 16px 16px;
+  background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(52, 211, 153, 0.22);
+  transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+.comment-bubble:active { transform: scale(0.99); }
+.comment-bubble.is-open { background: rgba(16, 185, 129, 0.16); border-color: rgba(52, 211, 153, 0.4); }
+.comment-bubble .comment-meta { margin-bottom: 4px; }
+.comment-more-btn {
+  width: 32px; height: 26px; margin: -4px -6px -4px 0; border-radius: 8px;
+  font-size: 17px; font-weight: 800; line-height: 1; color: var(--text-dim);
+}
+.comment-more-btn:hover, .comment-more-btn[aria-expanded="true"] { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+.comment-actions-row { display: flex; gap: 8px; animation: fadeUpIn 0.18s ease; }
+.comment-act {
+  flex: 1; min-height: 40px; padding: 8px 12px; border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border);
+  font-size: 13px; font-weight: 700; color: var(--text);
+}
+.comment-act.is-danger { color: #fda4af; }
+.comment-act.is-confirm { background: rgba(251, 113, 133, 0.16); border-color: rgba(251, 113, 133, 0.45); }
+
+/* =========================================================================
+   v10 · LANGE WÖRTER
+   Lange deutsche Komposita werden mit Bindestrich getrennt (nur Wörter ab 14 Buchstaben,
+   damit normaler Text ruhig bleibt). Passt ein Wort trotzdem nicht in eine Zeile,
+   bricht es um, statt über den Kartenrand zu ragen.
+   ========================================================================= */
+.slide-inner, .thumb-zone {
+  overflow-wrap: anywhere;
+  -webkit-hyphens: auto;
+  hyphens: auto;
+  -webkit-hyphenate-limit-before: 6;
+  -webkit-hyphenate-limit-after: 5;
+  hyphenate-limit-chars: 14 6 5;
+}
+.error-word { max-width: 100%; }
