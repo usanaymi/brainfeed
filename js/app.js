@@ -33,6 +33,9 @@
   var SWIPE_COMMIT_PX = 82;
   var SWIPE_SURE_PX = 165;
   var SETTINGS_KEY = 'brainfeed_settings_v1';
+  // v10: Aufwärmer nach so vielen falschen Antworten in Folge; Chance auf einen Aufwärmer beim Kaltstart
+  var WARMUP_AFTER_WRONG = 2;
+  var COLD_START_WARMUP_CHANCE = 0.6;
 
   // C4: eine einzige Zuordnung für Wischen, Buttons, Randleuchten und Pfeiltasten
   var SWIPE_MAP = { right: 'true', left: 'bullshit' };
@@ -618,6 +621,8 @@
       intervalMs: null,
       huh: false,
       saved: false,
+      huhSlides: {},
+      savedSlides: {},
       sureWrong: false,
       pendingNextSession: false,
       deferredSessionId: null
@@ -630,11 +635,64 @@
     st.lastProgressAt = normalizeTimestamp(raw.lastProgressAt);
     st.lastSessionId = (typeof raw.lastSessionId === 'string' && raw.lastSessionId) ? raw.lastSessionId : null;
     st.intervalMs = (typeof raw.intervalMs === 'number' && isFinite(raw.intervalMs) && raw.intervalMs > 0) ? raw.intervalMs : null;
-    st.huh = Boolean(raw.huh);
-    st.saved = Boolean(raw.saved);
+    // v10: Hä? und Merken gehören zur einzelnen Karte (Slide-ID → Zeitpunkt); huh/saved sagen nur,
+    // ob im Thema irgendeine Karte markiert ist (für Wiederholung und Lernlogik).
+    st.huhSlides = copySlideMarks(raw.huhSlides);
+    st.savedSlides = copySlideMarks(raw.savedSlides);
+    st.huh = Boolean(raw.huh) || Object.keys(st.huhSlides).length > 0;
+    st.saved = Boolean(raw.saved) || Object.keys(st.savedSlides).length > 0;
     st.sureWrong = Boolean(raw.sureWrong);
     st.pendingNextSession = Boolean(raw.pendingNextSession);
     st.deferredSessionId = (typeof raw.deferredSessionId === 'string' && raw.deferredSessionId) ? raw.deferredSessionId : null;
+    return st;
+  }
+
+  function copySlideMarks(raw) {
+    var out = {};
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      Object.keys(raw).forEach(function (k) { if (k && raw[k]) out[k] = typeof raw[k] === 'number' ? raw[k] : 1; });
+    }
+    return out;
+  }
+
+  // ---- v10: Hä? und Merken pro Karte ---------------------------------------------------
+  var MARK_KEYS = { huh: 'huhSlides', saved: 'savedSlides' };
+
+  function isSlideMarked(st, kind, slideId) {
+    var m = st && st[MARK_KEYS[kind]];
+    return Boolean(m && slideId && m[slideId]);
+  }
+
+  function markedSlideIds(st, kind) {
+    return Object.keys((st && st[MARK_KEYS[kind]]) || {});
+  }
+
+  /** Markiert genau diese Karte (oder hebt die Markierung auf); das Themen-Flag folgt automatisch. */
+  function setSlideMark(st, kind, slideId, on, now) {
+    var key = MARK_KEYS[kind];
+    if (!st[key] || typeof st[key] !== 'object') st[key] = {};
+    if (on) st[key][slideId] = now || Date.now();
+    else delete st[key][slideId];
+    st[kind] = Object.keys(st[key]).length > 0;
+    return Boolean(on);
+  }
+
+  /**
+   * Ältere Stände kannten Hä?/Merken nur pro Thema: die Markierung wandert auf die erste Frage des Themas.
+   * Markierungen gelöschter Karten werden aufgeräumt.
+   */
+  function migrateConceptMarks(targetStore, concept) {
+    var st = ensureConceptState(targetStore, concept.id);
+    var ids = {};
+    (concept.slides || []).forEach(function (sl) { ids[sl.id] = true; });
+    ['huh', 'saved'].forEach(function (kind) {
+      markedSlideIds(st, kind).forEach(function (id) { if (!ids[id]) setSlideMark(st, kind, id, false); });
+      if (st[kind] && markedSlideIds(st, kind).length === 0) {
+        var q = (concept.slides || []).filter(function (sl) { return sl.type !== 'info'; })[0] || (concept.slides || [])[0];
+        if (q) setSlideMark(st, kind, q.id, true, 1);
+        else st[kind] = false;
+      }
+    });
     return st;
   }
 
@@ -1097,6 +1155,10 @@
     this.freePractice = Boolean(opts.freePractice);
     this.sessionId = opts.sessionId || null;
     this.specials = Boolean(opts.specials);
+    // v10: Aufwärmer – leichte Fragen aus Themen, die schon sitzen (zählen nicht für den Lernstand)
+    this.warmups = Boolean(opts.warmups);
+    this.warmupAtStep = opts.warmupAtStart || 0;
+    this.wrongStreak = 0;
 
     this.servedCount = 0;
     this.lastConceptId = null;
@@ -1108,6 +1170,7 @@
     this.pretestedIds = {};
     this.newStartedIds = {};
     this.nextSpecialAt = this.specials ? this._randomSpecialGap() : Infinity;
+    this.nextWarmupAt = this.warmups ? this._randomWarmupGap() : Infinity;
 
     // FIX 4 (A5): Rescue persisted mid-session retries from previous reload (F5)
     if (this.store) {
@@ -1175,7 +1238,38 @@
   };
 
   /** Leitet aus einer Antwort die Wiederholungsplanung ab (B1, B2). */
+  FeedSelector.prototype._randomWarmupGap = function () {
+    // gelegentlich: alle 8 bis 12 Slides, nur wenn gerade nichts Fälliges wartet
+    return this.servedCount + 8 + Math.floor(this.rngFn() * 5);
+  };
+
+  /** Leichte Frage: Wiedererkennen aus einem Thema, das schon sitzt (notfalls im Aufbau). */
+  FeedSelector.prototype._makeWarmup = function (now) {
+    var self = this;
+    function pool(minStage) {
+      return (self.deck.concepts || []).filter(function (c) {
+        var st = ensureConceptState(self.store, c.id);
+        return c.id !== self.lastConceptId && !self._isConceptInRetries(c.id) && st.stage >= minStage && !st.sureWrong &&
+          (c.slides || []).some(function (s) { return s.type !== 'info'; });
+      });
+    }
+    var cands = pool(3);
+    if (!cands.length) cands = pool(2);
+    if (!cands.length) return null;
+    var c = cands[Math.floor(this.rngFn() * cands.length)];
+    var stage = ensureConceptState(this.store, c.id).stage;
+    var allowed = (c.slides || []).filter(function (s) { return self._slideAllowed(s, stage) && s.type !== 'info'; });
+    var easy = allowed.filter(function (s) { return PRETEST_TYPES[s.type]; });
+    var slide = this._leastRecentlySeen(easy.length ? easy : allowed, null);
+    if (!slide) return null;
+    return this._buildServedPayload(c, slide, false, 'warmup', { special: 'warmup' });
+  };
+
   FeedSelector.prototype.onAnswered = function (item, result, confidence) {
+    // Serie falscher Antworten (Schätzfragen und Sonder-Slides zählen nicht)
+    if (item && item.slide && !item.isPretest && !item.special) {
+      this.wrongStreak = result === 'correct' ? 0 : this.wrongStreak + 1;
+    }
     if (!item || !item.slide || item.special) return;
     if (item.isPretest) {
       this.scheduleRetry(item.conceptId, item.slide.id, { followUp: true });
@@ -1476,6 +1570,18 @@
     var nextSlideNum = this.servedCount + 1;
     var concepts = this.deck.concepts;
 
+    // v10: Kaltstart-Aufwärmer (1. oder 2. Karte) und Ventil nach einer Fehlerserie – je eine leichte Frage
+    if (this.warmupAtStep && nextSlideNum >= this.warmupAtStep) {
+      this.warmupAtStep = 0;
+      var wStart = this._makeWarmup(now);
+      if (wStart) return wStart;
+    }
+    if (this.warmups && this.wrongStreak >= WARMUP_AFTER_WRONG) {
+      this.wrongStreak = 0;
+      var wRelief = this._makeWarmup(now);
+      if (wRelief) return wRelief;
+    }
+
     // 1. PRIORITY 1: Eligible session retries (sure+wrong first, then oldest; never back-to-back)
     var eligibleRetryIdx = -1;
     for (var ri = 0; ri < this.sessionRetries.length; ri++) {
@@ -1544,6 +1650,13 @@
       var seenB = b.state.lastSeenAt === null ? 0 : b.state.lastSeenAt;
       return seenA - seenB;
     });
+
+    // v10: gelegentlicher Aufwärmer – ebenfalls nur, wenn nichts Fälliges ansteht
+    if (this.warmups && nextSlideNum >= this.nextWarmupAt && eligibleDue.length === 0) {
+      this.nextWarmupAt = this._randomWarmupGap();
+      var wSome = this._makeWarmup(now);
+      if (wSome) return wSome;
+    }
 
     // C3: Sonder-Slide nur, wenn gerade nichts Fälliges ansteht (verdrängt nie Fälliges)
     if (this.specials && nextSlideNum >= this.nextSpecialAt && eligibleDue.length === 0) {
@@ -2102,7 +2215,7 @@
         clean.conceptStates[cid] = normalizeConceptState(cid, rawStates[cid]);
       });
       clean.decks.forEach(function (d) {
-        d.concepts.forEach(function (c) { ensureConceptState(clean, c.id); });
+        d.concepts.forEach(function (c) { migrateConceptMarks(clean, c); });
       });
 
       if (parsed.slideSeenAt && typeof parsed.slideSeenAt === 'object') {
@@ -2251,8 +2364,8 @@
           var newSlide = concept.slides[sIdx];
           var oldId = newSlide.sourceId;
           if (!oldId) continue;
-          if (huhSet[oldId]) st.huh = true;
-          if (savedSet[oldId]) st.saved = true;
+          if (huhSet[oldId]) setSlideMark(st, 'huh', newSlide.id, true);
+          if (savedSet[oldId]) setSlideMark(st, 'saved', newSlide.id, true);
           if (Array.isArray(commMap[oldId]) && commMap[oldId].length > 0) {
             var normNotes = [];
             for (var nIdx = 0; nIdx < commMap[oldId].length; nIdx++) {
@@ -2303,8 +2416,8 @@
         var oldId = slides[i].id;
         if (!oldId) return;
         var st = ensureConceptState(targetStore, concept.id);
-        if (huh[oldId]) st.huh = true;
-        if (saved[oldId]) st.saved = true;
+        if (huh[oldId]) setSlideMark(st, 'huh', concept.slides[0].id, true);
+        if (saved[oldId]) setSlideMark(st, 'saved', concept.slides[0].id, true);
         var list = (Array.isArray(notes[oldId]) ? notes[oldId] : []).filter(function (n) { return n && typeof n.text === 'string' && n.text.trim(); });
         if (list.length > 0) {
           targetStore.userComments[concept.slides[0].id] = list.map(function (n) {
@@ -2456,6 +2569,20 @@
     bgDirty = true;
   }
 
+  /** v10: Jedes Thema im Deck bekommt einen leichten eigenen Farbstich (±27°) – beim Wischen wechselt die Farbe sanft mit. */
+  function conceptHueOffset(conceptId) {
+    if (!conceptId) return 0;
+    return ((hashString(String(conceptId)) % 7) - 3) * 9;
+  }
+
+  function setBackgroundForItem(item, deckHint) {
+    if (!item) return;
+    var deck = deckHint || getDeckById(item.deckId) || findDeckForConcept(store, item.conceptId);
+    if (!deck) return;
+    setBackgroundForDeck(deck);
+    bg.targetHue = (deckHue(deck) + conceptHueOffset(item.conceptId) + 360) % 360;
+  }
+
   function hslToRgb(h, s, l) {
     h = ((h % 360) + 360) % 360 / 360;
     var r, g, b;
@@ -2535,11 +2662,14 @@
     bgDirty = true;
   }
 
-  /** Indirektes Feedback: die Partikel pulsieren kurz grün (richtig) oder rot (falsch). */
+  /** Indirektes Feedback: die Partikel pulsieren kurz grün (richtig), rot (falsch) oder violett (geschätzt, kein Fehler). */
   function pulseBokeh(kind) {
     if (kind === 'correct') {
       pulseState.color = [52, 211, 153];
       pulseState.strength = 1;
+    } else if (kind === 'neutral') {
+      pulseState.color = [167, 139, 250];
+      pulseState.strength = 0.8;
     } else {
       pulseState.color = [248, 113, 113];
       pulseState.strength = 0.85;
@@ -2579,6 +2709,27 @@
     if (Math.abs(flow.sway) < 0.05 && flow.vel === 0) flow.sway = 0;
   }
 
+  // v10: Belohnung – die Partikel ziehen sich kurz zu einem Ring zusammen und lösen sich wieder
+  var gather = { start: 0, dur: 1700, strength: 0 };
+
+  function gatherParticles(strength) {
+    if (reducedMotion) return false;
+    gather.start = (window.performance && performance.now) ? performance.now() : Date.now();
+    gather.strength = Math.max(0, Math.min(1, strength || 1));
+    bgDirty = true;
+    return true;
+  }
+
+  /** Verlauf des Rings: 0 → 1 (einziehen), kurz halten, 1 → 0 (lösen). */
+  function gatherEnvelope(nowT) {
+    if (gather.strength <= 0) return 0;
+    var t = (nowT - gather.start) / gather.dur;
+    if (t <= 0 || t >= 1) { if (t >= 1) gather.strength = 0; return 0; }
+    var e = t < 0.32 ? t / 0.32 : (t < 0.55 ? 1 : 1 - (t - 0.55) / 0.45);
+    e = e * e * (3 - 2 * e);
+    return e * gather.strength;
+  }
+
   function hueStep(from, to, k) {
     var d = ((to - from + 540) % 360) - 180;
     return (from + d * k + 360) % 360;
@@ -2602,7 +2753,7 @@
     var pulseLive = pulseState.strength > 0 && (nowT - pulseState.start) < PULSE_MS + PULSE_SPREAD_MS;
     if (!pulseLive) pulseState.strength = 0;
 
-    var animating = Math.abs(dm) > 0.002 || Math.abs(dh) > 0.3 || pulseLive;
+    var animating = Math.abs(dm) > 0.002 || Math.abs(dh) > 0.3 || pulseLive || gather.strength > 0;
     // Reduzierte Bewegung: nur neu zeichnen, wenn sich wirklich etwas ändert
     if (reducedMotion && !animating && !bgDirty) {
       window.requestAnimationFrame(drawBokehFrame);
@@ -2619,6 +2770,8 @@
 
     var order = masteryToOrder(bg.mastery);
     var pts = [];
+    var gEnv = gatherEnvelope(nowT);
+    var ringR = Math.min(canvasW, canvasH) * 0.3;
     bokehCtx.globalCompositeOperation = 'screen';
     for (var i = 0; i < orbs.length; i++) {
       var o = orbs[i];
@@ -2644,6 +2797,12 @@
       // Nebel driftet dauerhaft weiter, das geordnete Gitter schwingt sanft aus und zurück
       var x = o.wx + ((o.hx || o.wx) - o.wx) * ord;
       var y = o.wy * (1 - ord) + ((o.hy || o.wy) + flow.sway * o.depth) * ord + breathe;
+      if (gEnv > 0) {
+        var ang = (i / orbs.length) * Math.PI * 2 + nowT * 0.0005;
+        var rr = o.spark ? ringR * 0.72 : ringR;
+        x += (canvasW / 2 + Math.cos(ang) * rr - x) * gEnv;
+        y += (canvasH / 2 + Math.sin(ang) * rr - y) * gEnv;
+      }
       var p = pulseAt(nowT, x, y);
       var rad = (o.rFog + (o.rOrd - o.rFog) * ord) * (1 + p * (reducedMotion ? 0 : 0.18)) * (reducedMotion ? 1 : 1 + 0.06 * Math.sin(o.tw * 0.7));
       var rgb = o.spark
@@ -2653,7 +2812,7 @@
       var r = Math.round(rgb[0] * (1 - mix) + pulseState.color[0] * mix);
       var g = Math.round(rgb[1] * (1 - mix) + pulseState.color[1] * mix);
       var b = Math.round(rgb[2] * (1 - mix) + pulseState.color[2] * mix);
-      var a = Math.min(0.9, (o.alphaFog * (1 - ord) + 0.34 * ord) * glow + p * 0.16);
+      var a = Math.min(0.9, (o.alphaFog * (1 - ord) + 0.34 * ord) * glow + p * (0.16 + 0.24 * ord) + gEnv * 0.14);
       var col = r + ',' + g + ',' + b;
       var rg = bokehCtx.createRadialGradient(x, y, 0, x, y, rad);
       rg.addColorStop(0, 'rgba(' + col + ',' + a.toFixed(3) + ')');
@@ -2790,6 +2949,10 @@
   var feedIdle = false;
   var sessionStats = createSessionStats();
   var checkpointBase = createSessionStats();
+  var coldStartPending = true;
+  var checkpointProgress = null;
+  var sessionProgressStart = null;
+  var dayDoneShown = false;
   var sinceCheckpoint = 0;
   var streak = 0;
   var lastActivityAt = Date.now();
@@ -3115,9 +3278,9 @@
         '<span class="type-pill">' + escapeHtml(TYPE_LABELS[slide.type] || slide.type) + '</span>' +
         (item.isRetry ? '<span class="repeat-pill">' + (item.followUp ? 'Check' : 'Wiederholung') + '</span>' : '') +
         (item.isPretest ? '<span class="pretest-pill">Erst schätzen</span>' : '') +
-        (item.special ? '<span class="special-pill">' + escapeHtml(SPECIAL_LABELS[item.special] || '') + '</span>' : '') +
+        (item.special && SPECIAL_LABELS[item.special] ? '<span class="special-pill">' + escapeHtml(SPECIAL_LABELS[item.special]) + '</span>' : '') +
       '</div>';
-    if (item.special) section.classList.add('is-special');
+    if (item.special && SPECIAL_LABELS[item.special]) section.classList.add('is-special');
 
     if (slide.type === 'info') {
       var bodyHtml = slide.subtext ? '<p class="slide-body">' + escapeHtml(slide.subtext) + '</p>' : '';
@@ -3238,6 +3401,38 @@
     }).join('');
   }
 
+  /** v10: Stärke der Belohnung – echter Fortschritt (neu sitzend / Stufe höher) zählt mehr als bloßes Antworten. */
+  function checkpointTier(delta) {
+    if (!delta) return 0;
+    if (delta.newlySolid > 0 || delta.stageUps > 0) return 2;
+    return delta.answered > 0 ? 1 : 0;
+  }
+
+  /** Fortschritt aller Decks im Feed zusammen (für den wachsenden Balken). */
+  function feedProgress() {
+    return computeDeckProgress(allConceptsOf(getFeedDecks()), store);
+  }
+
+  /** Balken, der von „vorher“ auf „jetzt“ wächst; die Zielbreiten stehen in data-to. */
+  function rewardStackHtml(from, to) {
+    var total = Math.max(1, to.total || from.total || 1);
+    function seg(key, cls) {
+      var a = ((from[key] || 0) / total * 100).toFixed(2), b = ((to[key] || 0) / total * 100).toFixed(2);
+      return '<span class="' + cls + '" style="width:' + a + '%" data-to="' + b + '"></span>';
+    }
+    return '<div class="progress-stack cp-stack" aria-hidden="true">' +
+      seg('solid', 'seg-3') + seg('building', 'seg-2') + seg('shaky', 'seg-1') + seg('never', 'seg-0') + '</div>';
+  }
+
+  function gainHtml(delta) {
+    var n = 0, label = '';
+    if (delta.newlySolid > 0) { n = delta.newlySolid; label = 'sitzen neu'; }
+    else if (delta.stageUps > 0) { n = delta.stageUps; label = delta.stageUps === 1 ? 'Thema eine Stufe weiter' : 'Themen eine Stufe weiter'; }
+    else if (delta.newLearned > 0) { n = delta.newLearned; label = delta.newLearned === 1 ? 'neues Thema' : 'neue Themen'; }
+    if (!n) return '';
+    return '<div class="cp-gain">+<span class="cp-count" data-to="' + n + '">0</span> ' + escapeHtml(label) + '</div>';
+  }
+
   function checkpointHtml(item) {
     var d = item.delta;
     var headline, sub;
@@ -3250,13 +3445,47 @@
     } else {
       headline = d.correct + ' von ' + d.answered + ' richtig';
     }
-    sub = d.answered + ' Antworten seit dem letzten Checkpoint, ' + d.correct + ' richtig. Wisch weiter – der Feed läuft.';
+    sub = d.answered + (d.answered === 1 ? ' Antwort' : ' Antworten') + ' seit dem letzten Checkpoint, ' + d.correct + ' richtig. Wisch weiter – der Feed läuft.';
     return '<span class="type-pill">Checkpoint</span>' +
       '<p class="checkpoint-big">' + escapeHtml(headline) + '</p>' +
+      (item.progFrom && item.progTo ? '<div class="cp-reward">' + rewardStackHtml(item.progFrom, item.progTo) + gainHtml(d) + '</div>' : '') +
       '<p class="checkpoint-sub">' + escapeHtml(sub) + '</p>' +
       tightNotesHtml() +
       '<div class="swipe-on-hint">↑ weiter wischen</div>';
   }
+
+
+  /**
+   * Spielt die Belohnung einmal ab, sobald Checkpoint oder „Für heute geschafft“ sichtbar wird:
+   * Balken wächst, Zahl zählt hoch; ab echtem Fortschritt zusätzlich Partikel-Ring, Puls und leiser Ton.
+   */
+  function celebrateItem(item, el) {
+    if (!item || item.celebrated || !el) return 0;
+    item.celebrated = true;
+    var tier = item.slide.type === 'feed_idle' ? (item.dayDone ? 3 : 0) : checkpointTier(item.delta);
+    if (!tier) return 0;
+    el.classList.add('is-celebrated');
+    var segs = el.querySelectorAll('.cp-stack > span');
+    for (var i = 0; i < segs.length; i++) segs[i].style.width = segs[i].dataset.to + '%';
+    var counters = el.querySelectorAll('.cp-count');
+    Array.prototype.forEach.call(counters, function (c) {
+      var target = Number(c.dataset.to) || 0;
+      if (reducedMotion || target <= 1) { c.textContent = String(target); return; }
+      var step = 0, steps = Math.min(target, 12);
+      var iv = setInterval(function () {
+        step += 1;
+        c.textContent = String(Math.round(target * step / steps));
+        if (step >= steps) clearInterval(iv);
+      }, 700 / steps);
+    });
+    if (tier >= 2) {
+      gatherParticles(tier === 3 ? 1 : 0.75);
+      pulseBokeh('correct');
+      Signals.play(tier === 3 ? 'streak' : 'correct');
+    }
+    return tier;
+  }
+
 
   function formatRelative(ms, now) {
     var diff = ms - now;
@@ -3276,8 +3505,15 @@
     var deferredHtml = item.deferredCount > 0
       ? '<div class="deferred-note">' + item.deferredCount + ' ' + (item.deferredCount === 1 ? 'Wiederholung wandert' : 'Wiederholungen wandern') + ' wegen des Abstands in die nächste Sitzung.</div>'
       : '';
-    return '<span class="type-pill">Pause</span>' +
-      '<h2 class="slide-headline">Gerade nichts fällig und nichts Neues.</h2>' +
+    // v10: Wer heute gelernt hat, bekommt hier die stärkste Belohnung – fürs Aufhören dürfen
+    var done = item.dayDone;
+    var headline = done ? 'Für heute geschafft.' : 'Gerade nichts fällig und nichts Neues.';
+    var reward = done && item.progFrom && item.progTo
+      ? '<div class="cp-reward">' + rewardStackHtml(item.progFrom, item.progTo) + gainHtml(item.delta || {}) + '</div>'
+      : '';
+    return '<span class="type-pill">' + (done ? 'Geschafft' : 'Pause') + '</span>' +
+      '<h2 class="slide-headline' + (done ? ' checkpoint-big' : '') + '">' + headline + '</h2>' +
+      reward +
       '<p class="checkpoint-sub">' + escapeHtml(when) + ' Heute: ' + sessionStats.answered + ' Antworten, ' + sessionStats.correct + ' richtig.</p>' +
       deferredHtml +
       tightNotesHtml() +
@@ -3437,6 +3673,7 @@
     if (item.isPretest) {
       // B1: richtiges Schätzen wird belohnt, ein Fehler bleibt ohne negatives Signal
       if (result === 'correct') { Signals.play('correct'); pulseBokeh('correct'); }
+      else pulseBokeh('neutral');
     } else {
       var sig = nextStreakSignal(streak, result);
       streak = sig.streak;
@@ -3445,7 +3682,7 @@
       if (sig.signal === 'streak') showToast('Serie: ' + streak + ' richtig in Folge');
     }
     var deck = getDeckById(item.deckId) || findDeckForConcept(store, item.conceptId);
-    if (deck) setBackgroundForDeck(deck);
+    if (deck) setBackgroundForItem(item, deck);
     syncActionRail();
   }
 
@@ -3648,7 +3885,10 @@
     // Statt „Runde durch“: ein überswipebarer Checkpoint
     if (sinceCheckpoint >= CHECKPOINT_EVERY) {
       sinceCheckpoint = 0;
-      var cp = { slide: { id: 'checkpoint_' + feedItems.length, type: 'checkpoint' }, resolved: true, delta: statsDelta() };
+      var progNow = feedProgress();
+      var cp = { slide: { id: 'checkpoint_' + feedItems.length, type: 'checkpoint' }, resolved: true, delta: statsDelta(),
+        progFrom: checkpointProgress || progNow, progTo: progNow };
+      checkpointProgress = progNow;
       checkpointBase = Object.assign({}, sessionStats);
       pushFeedItem(cp);
       return true;
@@ -3658,11 +3898,17 @@
 
     if (nextRes.done) {
       feedIdle = true;
+      var dayDone = sessionStats.answered > 0 && !dayDoneShown;
+      if (dayDone) dayDoneShown = true;
       pushFeedItem({
         slide: { id: 'feed_idle_' + feedItems.length, type: 'feed_idle' },
         conceptTitle: '',
         deferredCount: nextRes.deferredCount || 0,
-        resolved: true
+        resolved: true,
+        dayDone: dayDone,
+        progFrom: sessionProgressStart,
+        progTo: dayDone ? feedProgress() : null,
+        delta: Object.assign({}, sessionStats)
       });
       return true;
     }
@@ -3700,15 +3946,13 @@
     decks.forEach(function (deck) {
       (deck.concepts || []).forEach(function (concept) {
         var st = ensureConceptState(store, concept.id);
-        if (mode === 'huh' && !st.huh) return;
-        if (mode === 'saved' && !st.saved) return;
-        var info = null, questions = [];
-        concept.slides.forEach(function (sl) {
-          if (sl.type === 'info') { if (!info) info = sl; } else questions.push(sl);
-        });
-        // B1: auch hier zuerst abrufen; die Erklärung erscheint nach der ersten Antwort
-        var ordered = questions.length ? questions : (info ? [info] : []);
-        ordered.forEach(function (sl, qi) {
+        // v10: genau die Karten, die markiert wurden – in der Reihenfolge des Themas
+        var marked = markedSlideIds(st, mode);
+        if (marked.length === 0) return;
+        var info = null;
+        concept.slides.forEach(function (sl) { if (sl.type === 'info' && !info) info = sl; });
+        var ordered = concept.slides.filter(function (sl) { return marked.indexOf(sl.id) !== -1; });
+        ordered.forEach(function (sl) {
           var item = {
             slide: sl,
             conceptId: concept.id,
@@ -3717,7 +3961,7 @@
             isRetry: false,
             resolved: sl.type === 'info',
             recallPhase: SELF_RATED_TYPES[sl.type] ? 'prompt' : null,
-            resolutionInfo: (qi === 0 && questions.length && info) ? info : null,
+            resolutionInfo: (sl.type !== 'info' && info) ? info : null,
             isCorrect: null,
             guess: false
           };
@@ -3746,6 +3990,7 @@
 
   function buildFeed(mode, freePractice) {
     currentMode = mode || 'feed';
+    scheduleHistorySync();
     currentSessionId = newSessionId();
     lastActivityAt = Date.now();
     feedDirty = false;
@@ -3764,12 +4009,21 @@
     sessionStats = createSessionStats();
     checkpointBase = createSessionStats();
     sinceCheckpoint = 0;
+    sessionProgressStart = feedProgress();
+    checkpointProgress = sessionProgressStart;
+    dayDoneShown = false;
     streak = 0;
     feedSelector = null;
     setBackgroundForDeck(decks[0] || getActiveDeck());
 
     if (currentMode === 'feed' && decks.length) {
-      feedSelector = new FeedSelector(decks, store, { freePractice: Boolean(freePractice), sessionId: currentSessionId, specials: true });
+      var warmupAtStart = 0;
+      if (coldStartPending) {
+        coldStartPending = false;
+        // Nach dem kompletten Schließen: mit 60 % ist die 1. oder 2. Karte eine leichte Frage
+        if (Math.random() < COLD_START_WARMUP_CHANCE) warmupAtStart = Math.random() < 0.5 ? 1 : 2;
+      }
+      feedSelector = new FeedSelector(decks, store, { freePractice: Boolean(freePractice), sessionId: currentSessionId, specials: true, warmups: true, warmupAtStart: warmupAtStart });
       appendNextFromSelector();
       snapToIndex(0, false);
       updateModeBadges();
@@ -3832,7 +4086,11 @@
     feedTrackEl.style.transition = (animate && !reducedMotion) ? 'transform 0.32s cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
     feedTrackEl.style.transform = 'translate3d(0, ' + y + 'px, 0)';
     var curr = feedItems[currentIndex];
-    if (curr && curr.deckId) setBackgroundForDeck(getDeckById(curr.deckId));
+    if (curr && curr.deckId) setBackgroundForItem(curr);
+    if (curr && (curr.slide.type === 'checkpoint' || curr.slide.type === 'feed_idle') && !curr.celebrated) {
+      var shownEl = feedTrackEl.children[currentIndex];
+      setTimeout(function () { celebrateItem(curr, shownEl); }, animate && !reducedMotion ? 320 : 30);
+    }
     syncActionRail();
     updateProgressBar();
   }
@@ -3924,7 +4182,7 @@
     if (!isContentItem(curr)) return;
     spawnHuhBurst(x, y);
     var st = ensureConceptState(store, curr.conceptId || curr.slide.conceptId);
-    st.huh = true;
+    setSlideMark(st, 'huh', curr.slide.id, true);
     if (currentMode === 'feed' && feedSelector) {
       feedSelector.scheduleRetry(curr.conceptId || curr.slide.conceptId, curr.slide.id);
     }
@@ -4213,8 +4471,8 @@
     getFeedDecks().forEach(function (deck) {
       for (var i = 0; i < deck.concepts.length; i++) {
         var st = ensureConceptState(store, deck.concepts[i].id);
-        if (st.huh) huhCount++;
-        if (st.saved) savedCount++;
+        huhCount += markedSlideIds(st, 'huh').length;
+        savedCount += markedSlideIds(st, 'saved').length;
       }
     });
     tabHuhBadgeEl.textContent = String(huhCount);
@@ -4239,14 +4497,16 @@
     actionRailEl.classList.remove('is-hidden');
 
     var st = ensureConceptState(store, curr.conceptId || curr.slide.conceptId);
-    railHuhBtn.classList.toggle('is-huh-active', st.huh);
+    var huhOn = isSlideMarked(st, 'huh', curr.slide.id);
+    var savedOn = isSlideMarked(st, 'saved', curr.slide.id);
+    railHuhBtn.classList.toggle('is-huh-active', huhOn);
     var huhCircle = railHuhSvg.querySelector('.huh-circle');
     var huhQ = railHuhSvg.querySelector('.huh-q');
     var huhDot = railHuhSvg.querySelector('.huh-dot');
-    huhCircle.setAttribute('fill', st.huh ? '#ff6b4a' : 'none');
-    huhCircle.setAttribute('stroke', st.huh ? '#ff6b4a' : '#ffffff');
-    huhQ.setAttribute('stroke', st.huh ? '#070912' : '#ffffff');
-    huhDot.setAttribute('fill', st.huh ? '#070912' : '#ffffff');
+    huhCircle.setAttribute('fill', huhOn ? '#ff6b4a' : 'none');
+    huhCircle.setAttribute('stroke', huhOn ? '#ff6b4a' : '#ffffff');
+    huhQ.setAttribute('stroke', huhOn ? '#070912' : '#ffffff');
+    huhDot.setAttribute('fill', huhOn ? '#070912' : '#ffffff');
 
     var locked = isCommentsLockedForItem(curr);
     railCommentBtn.classList.toggle('is-locked', locked);
@@ -4254,11 +4514,11 @@
     railCommentBtn.setAttribute('aria-label', locked ? 'Kommentare gesperrt bis zur Antwort' : 'Kommentare öffnen');
     railCommentCountEl.textContent = String(getSlideCommentCount(curr.slide));
 
-    railSaveBtn.classList.toggle('is-save-active', st.saved);
+    railSaveBtn.classList.toggle('is-save-active', savedOn);
     var savePath = railSaveSvg.querySelector('.save-path');
-    savePath.setAttribute('fill', st.saved ? '#facc15' : 'none');
-    savePath.setAttribute('stroke', st.saved ? '#facc15' : '#ffffff');
-    railSaveLabelEl.textContent = st.saved ? 'Gemerkt' : 'Merken';
+    savePath.setAttribute('fill', savedOn ? '#facc15' : 'none');
+    savePath.setAttribute('stroke', savedOn ? '#facc15' : '#ffffff');
+    railSaveLabelEl.textContent = savedOn ? 'Gemerkt' : 'Merken';
   }
 
   railHuhBtn.addEventListener('click', function () {
@@ -4266,15 +4526,15 @@
     if (!isContentItem(curr)) return;
     var cid = curr.conceptId || curr.slide.conceptId;
     var st = ensureConceptState(store, cid);
-    st.huh = !st.huh;
-    if (st.huh && currentMode === 'feed' && feedSelector) {
+    var huhOn = setSlideMark(st, 'huh', curr.slide.id, !isSlideMarked(st, 'huh', curr.slide.id));
+    if (huhOn && currentMode === 'feed' && feedSelector) {
       feedSelector.scheduleRetry(cid, curr.slide.id);
     }
     saveStore(store, STORE_KEY);
     animateIconPop(railHuhSvg);
     syncActionRail();
     updateModeBadges();
-    if (st.huh) showToast('Als „Hä?“ markiert – kommt später nochmal');
+    if (huhOn) showToast('Als „Hä?“ markiert – kommt später nochmal');
     else {
       showToast('„Hä?“ entfernt');
       if (currentMode === 'huh') buildFeed('huh', false);
@@ -4285,12 +4545,12 @@
     var curr = feedItems[currentIndex];
     if (!isContentItem(curr)) return;
     var st = ensureConceptState(store, curr.conceptId || curr.slide.conceptId);
-    st.saved = !st.saved;
+    var savedOn = setSlideMark(st, 'saved', curr.slide.id, !isSlideMarked(st, 'saved', curr.slide.id));
     saveStore(store, STORE_KEY);
     animateIconPop(railSaveSvg);
     syncActionRail();
     updateModeBadges();
-    if (st.saved) showToast('Konzept gemerkt');
+    if (savedOn) showToast('Karte gemerkt');
     else {
       showToast('Aus Merken entfernt');
       if (currentMode === 'saved') buildFeed('saved', false);
@@ -4389,21 +4649,30 @@
     }
     for (var u = 0; u < userList.length; u++) {
       var note = userList[u];
-      var cls = 'comment-row' + (note.id === lastChangedNoteId ? ' is-new' : '') + (note.id === editingNoteId ? ' is-being-edited' : '');
+      var cls = 'comment-row is-own' + (note.id === lastChangedNoteId ? ' is-new' : '') + (note.id === editingNoteId ? ' is-being-edited' : '');
+      var open = note.id === openNoteActionsId;
+      var confirmDel = note.id === pendingNoteDeleteId;
       html +=
         '<div class="' + cls + '" data-note-id="' + escapeHtml(note.id) + '">' +
           '<div class="comment-avatar is-user">D</div>' +
           '<div class="comment-content">' +
-            '<div class="comment-meta">' +
-              '<span class="comment-author">' + escapeHtml(note.author || '@du') +
-                (note.editedAt ? '<span class="comment-edited">· bearbeitet</span>' : '') +
-              '</span>' +
-              '<span class="comment-actions">' +
-                '<button type="button" class="comment-edit-btn" data-edit-note="' + escapeHtml(note.id) + '">Bearbeiten</button>' +
-                '<button type="button" class="comment-del-btn" data-del-note="' + escapeHtml(note.id) + '">Löschen</button>' +
-              '</span>' +
+            '<div class="comment-bubble' + (open ? ' is-open' : '') + '" data-note-bubble="' + escapeHtml(note.id) + '">' +
+              '<div class="comment-meta">' +
+                '<span class="comment-author">' + escapeHtml(note.author || '@du') +
+                  (note.editedAt ? '<span class="comment-edited">· bearbeitet</span>' : '') +
+                '</span>' +
+                '<button type="button" class="comment-more-btn" data-note-more="' + escapeHtml(note.id) + '" aria-label="Optionen" aria-expanded="' + (open ? 'true' : 'false') + '">⋯</button>' +
+              '</div>' +
+              '<p class="comment-text">' + escapeHtml(note.text) + '</p>' +
             '</div>' +
-            '<p class="comment-text">' + escapeHtml(note.text) + '</p>' +
+            (open
+              ? '<div class="comment-actions-row">' +
+                  '<button type="button" class="comment-act" data-edit-note="' + escapeHtml(note.id) + '">Bearbeiten</button>' +
+                  '<button type="button" class="comment-act is-danger' + (confirmDel ? ' is-confirm' : '') + '" data-del-note="' + escapeHtml(note.id) + '">' +
+                    (confirmDel ? 'Wirklich löschen?' : 'Löschen') +
+                  '</button>' +
+                '</div>'
+              : '') +
           '</div>' +
         '</div>';
     }
@@ -4439,17 +4708,62 @@
     if (keepFocus) commentInputEl.focus();
   }
 
+  // v10: Aktionen für eigene Kommentare – per „⋯“ oder langem Druck auf die Sprechblase
+  var openNoteActionsId = null;
+  var pendingNoteDeleteId = null;
+  var noteLongPress = { timer: null, x: 0, y: 0, fired: false };
+
+  function toggleNoteActions(id) {
+    openNoteActionsId = openNoteActionsId === id ? null : id;
+    pendingNoteDeleteId = null;
+    renderComments();
+    var row = commentsListEl.querySelector('[data-note-id="' + id + '"]');
+    if (row && openNoteActionsId) row.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+  }
+
+  commentsListEl.addEventListener('pointerdown', function (e) {
+    var bubble = e.target.closest('[data-note-bubble]');
+    if (!bubble || e.target.closest('button')) return;
+    clearTimeout(noteLongPress.timer);
+    noteLongPress.x = e.clientX;
+    noteLongPress.y = e.clientY;
+    noteLongPress.fired = false;
+    var id = bubble.dataset.noteBubble;
+    noteLongPress.timer = setTimeout(function () {
+      noteLongPress.fired = true;
+      if (settings.vibration && vibrationSupported) { try { navigator.vibrate(8); } catch (err) {} }
+      openNoteActionsId = null;
+      toggleNoteActions(id);
+    }, LONG_PRESS_MS);
+  });
+  commentsListEl.addEventListener('pointermove', function (e) {
+    if (Math.abs(e.clientX - noteLongPress.x) > 8 || Math.abs(e.clientY - noteLongPress.y) > 8) clearTimeout(noteLongPress.timer);
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (ev) {
+    commentsListEl.addEventListener(ev, function () { clearTimeout(noteLongPress.timer); });
+  });
+  commentsListEl.addEventListener('contextmenu', function (e) {
+    if (e.target.closest('[data-note-bubble]')) e.preventDefault();
+  });
+
   commentsListEl.addEventListener('click', function (e) {
     var slide = currentCommentSlide();
     if (!slide) return;
+    var more = e.target.closest('[data-note-more]');
+    if (more) { toggleNoteActions(more.dataset.noteMore); return; }
     var editBtn = e.target.closest('[data-edit-note]');
     if (editBtn) {
+      openNoteActionsId = null;
       startEditComment(editBtn.dataset.editNote);
       return;
     }
     var delBtn = e.target.closest('[data-del-note]');
     if (!delBtn) return;
     var id = delBtn.dataset.delNote;
+    // Löschen fragt einmal nach
+    if (pendingNoteDeleteId !== id) { pendingNoteDeleteId = id; renderComments(); return; }
+    pendingNoteDeleteId = null;
+    openNoteActionsId = null;
     if (deleteUserComment(store, slide.id, id)) {
       if (editingNoteId === id) { setEditMode(null); commentInputEl.value = ''; }
       saveStore(store, STORE_KEY);
@@ -4468,6 +4782,9 @@
     }
     clearTimeout(commentsCloseTimer);
     isCommentsOpen = true;
+    scheduleHistorySync();
+    openNoteActionsId = null;
+    pendingNoteDeleteId = null;
     setEditMode(null);
     commentInputEl.value = '';
     renderComments();
@@ -4485,6 +4802,7 @@
   function closeComments() {
     if (commentsOverlayEl.classList.contains('is-hidden')) { isCommentsOpen = false; return; }
     isCommentsOpen = false;
+    scheduleHistorySync();
     if (editingNoteId) { setEditMode(null); commentInputEl.value = ''; }
     commentInputEl.blur();
     commentsSheetEl.classList.remove('is-dragging');
@@ -4689,6 +5007,12 @@
       if (targetStore.userComments) delete targetStore.userComments[id];
       if (targetStore.slideSeenAt) delete targetStore.slideSeenAt[id];
       if (targetStore.choiceOrders) delete targetStore.choiceOrders[id];
+    });
+    Object.keys(targetStore.conceptStates || {}).forEach(function (cid) {
+      var st = targetStore.conceptStates[cid];
+      ['huh', 'saved'].forEach(function (kind) {
+        ids.forEach(function (id) { if (isSlideMarked(st, kind, id)) setSlideMark(st, kind, id, false); });
+      });
     });
   }
 
@@ -5123,6 +5447,7 @@
     var def = order[idx];
     var isLast = idx === order.length - 1;
     composerKey = key;
+    scheduleHistorySync();
     composerLabelEl.textContent = def.label;
     composerStepEl.textContent = (idx + 1) + ' / ' + order.length;
     composerInputEl.value = editorState.fields[key] || '';
@@ -5143,6 +5468,7 @@
   function closeComposer() {
     if (!composerKey) return;
     composerKey = null;
+    scheduleHistorySync();
     composerEl.classList.remove('is-open');
     composerInputEl.blur();
     composerEl.classList.add('is-hidden');
@@ -5207,12 +5533,14 @@
     }
     if (editorState.mode === 'slide' && editorState.slide.type === 'swipe') editorState.truthBullshit = Boolean(editorState.slide.is_bullshit);
     composerKey = null;
+    scheduleHistorySync();
     composerEl.classList.add('is-hidden');
     composerEl.hidden = true;
     composerEl.classList.remove('is-open');
     renderEditor();
     clearTimeout(editorCloseTimer);
     isEditorOpen = true;
+    scheduleHistorySync();
     finishReading();
     editorOverlayEl.hidden = false;
     editorOverlayEl.classList.remove('is-hidden');
@@ -5226,6 +5554,7 @@
   function closeEditor() {
     if (!isEditorOpen) return;
     isEditorOpen = false;
+    scheduleHistorySync();
     closeComposer();
     var active = document.activeElement;
     if (active && editorOverlayEl.contains(active)) active.blur();
@@ -5446,6 +5775,7 @@
     renderSlideActions();
     clearTimeout(actionsCloseTimer);
     isActionsOpen = true;
+    scheduleHistorySync();
     actionsOverlayEl.hidden = false;
     actionsOverlayEl.classList.remove('is-hidden');
     void actionsOverlayEl.offsetWidth;
@@ -5456,6 +5786,7 @@
   function closeSlideActions() {
     if (!isActionsOpen) return;
     isActionsOpen = false;
+    scheduleHistorySync();
     actionsOverlayEl.classList.remove('is-open');
     clearTimeout(actionsCloseTimer);
     actionsCloseTimer = setTimeout(function () {
@@ -5502,6 +5833,66 @@
   });
 
   // =========================================================================
+  // 12c. ZURÜCK-TASTE DES HANDYS (v10)
+  // =========================================================================
+  /*
+   * Jede offene Ebene (Hä?-/Gespeichert-Tab, Menü, Kommentare, Aktionsmenü, Editor, Schreibfeld) ist ein
+   * Eintrag im Browserverlauf. Die Zurück-Taste schließt so immer die oberste Ebene; erst im Feed ist
+   * nichts mehr im Verlauf, und die App schließt wie gewohnt.
+   */
+  var navDepth = 0;
+  var ignorePops = 0;
+  var historySyncTimer = null;
+
+  function desiredNavDepth() {
+    return (currentMode !== 'feed' ? 1 : 0) + (isModalOpen ? 1 : 0) + (isCommentsOpen ? 1 : 0) +
+      (isActionsOpen ? 1 : 0) + (isEditorOpen ? 1 : 0) + (composerKey ? 1 : 0);
+  }
+
+  /** Mehrere Änderungen im selben Moment (z. B. Menü zu, Editor auf) werden zu einem Abgleich zusammengefasst. */
+  function scheduleHistorySync() {
+    if (historySyncTimer !== null) return;
+    historySyncTimer = setTimeout(function () { historySyncTimer = null; syncHistory(); }, 0);
+  }
+
+  function syncHistory() {
+    if (!window.history || typeof history.pushState !== 'function') return;
+    var want = desiredNavDepth();
+    while (navDepth < want) {
+      navDepth += 1;
+      history.pushState({ brainfeed: true, depth: navDepth }, '');
+    }
+    if (navDepth > want) {
+      var n = navDepth - want;
+      navDepth = want;
+      ignorePops += 1;
+      history.go(-n);
+    }
+  }
+
+  /** Schließt die oberste offene Ebene (Reihenfolge: Schreibfeld → Editor → Aktionsmenü → Kommentare → Menü → Tab). */
+  function closeTopLayer() {
+    if (composerKey) { closeComposer(); return true; }
+    if (isEditorOpen) { closeEditor(); return true; }
+    if (isActionsOpen) { closeSlideActions(); return true; }
+    if (isCommentsOpen) { closeComments(); return true; }
+    if (isModalOpen) { closeModal(); return true; }
+    if (currentMode !== 'feed') { buildFeed('feed', false); return true; }
+    return false;
+  }
+
+  window.addEventListener('popstate', function (e) {
+    var depth = e.state && typeof e.state.depth === 'number' ? e.state.depth : 0;
+    navDepth = depth;
+    if (ignorePops > 0) { ignorePops -= 1; return; }
+    // Zurück gedrückt: so viele Ebenen schließen, bis die App zum Verlauf passt
+    var guard = 8;
+    while (desiredNavDepth() > navDepth && guard-- > 0) {
+      if (!closeTopLayer()) break;
+    }
+  });
+
+  // =========================================================================
   // 13. MODAL: MEINE DECKS (B5, B7, B9, C1, C2), STOFF LADEN (A3) & TESTS
   // =========================================================================
   function setModalTab(tabName) {
@@ -5518,6 +5909,7 @@
   function openModal(tabName) {
     if (isCommentsOpen) closeComments();
     isModalOpen = true;
+    scheduleHistorySync();
     pendingDeleteDeckId = null;
     setModalTab(tabName || 'decks');
     modalOverlayEl.classList.remove('is-hidden');
@@ -5525,6 +5917,7 @@
 
   function closeModal() {
     isModalOpen = false;
+    scheduleHistorySync();
     pendingDeleteDeckId = null;
     modalOverlayEl.classList.add('is-hidden');
     if (feedDirty) {
@@ -7603,10 +7996,14 @@
       var c = deck && deck.concepts[0];
       if (!c) return false;
       var item = { slide: c.slides[1] || c.slides[0], conceptId: c.id, deckId: deck.id, conceptTitle: c.title, resolved: false };
+      // Die Tests laufen im geöffneten Menü – dort öffnet sich das Aktionsmenü absichtlich nicht; kurz „draußen“ prüfen
+      var modalWasOpen = isModalOpen;
+      isModalOpen = false;
       openSlideActions(item);
       var labels = Array.prototype.map.call(actionsListEl.querySelectorAll('[data-slide-action]'), function (b) { return b.dataset.slideAction; }).join();
       var open = isActionsOpen && actionsOverlayEl.classList.contains('is-open');
       closeSlideActions();
+      isModalOpen = modalWasOpen;
       var synth = itemContext({ slide: { id: 'cross::x', synthetic: true, type: 'tap_choice' } }) === null;
       return open && (labels === 'edit-slide,add-variant,new-card,delete' || labels === 'edit-card,new-card,delete') && !isActionsOpen && synth && ts === store && LONG_PRESS_MS >= 400;
     });
@@ -7649,6 +8046,200 @@
       return Boolean(v) && js === 'js/app.js?v=' + v && pwa === 'js/pwa.js?v=' + v;
     });
 
+    // ---- v10: Hä? und Merken gehören zur Karte ----
+    test('v10.1 Hä?/Merken markieren genau eine Karte – andere Fragen desselben Themas bleiben frei', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(1), { activate: true }).deck;
+      var c = d.concepts[0], st = ensureConceptState(ts, c.id);
+      setSlideMark(st, 'huh', c.slides[1].id, true);
+      setSlideMark(st, 'saved', c.slides[2].id, true);
+      saveStore(ts, TEST_TMP_KEY);
+      var re = loadStore(TEST_TMP_KEY);
+      SafeStorage.removeItem(TEST_TMP_KEY);
+      var rs = re.conceptStates[c.id];
+      var off = setSlideMark(rs, 'huh', c.slides[1].id, false);
+      return isSlideMarked(st, 'huh', c.slides[1].id) && !isSlideMarked(st, 'huh', c.slides[0].id) && !isSlideMarked(st, 'huh', c.slides[2].id) &&
+        isSlideMarked(rs, 'saved', c.slides[2].id) && !isSlideMarked(rs, 'saved', c.slides[1].id) &&
+        off === false && rs.huh === false && rs.saved === true;
+    });
+    test('v10.2 Gemeldeter Fehler: nach Neuladen leuchtet Hä? nur an der markierten Karte', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(5), { activate: true }).deck;
+      var sel = new FeedSelector(d, ts, { nowFn: function () { return 1000; } });
+      sel.next(); sel.next();
+      var third = sel.next();
+      setSlideMark(ensureConceptState(ts, third.conceptId), 'huh', third.slide.id, true);
+      sel.scheduleRetry(third.conceptId, third.slide.id);
+      saveStore(ts, TEST_TMP_KEY);
+      var re = loadStore(TEST_TMP_KEY);
+      SafeStorage.removeItem(TEST_TMP_KEY);
+      var sel2 = new FeedSelector(re.decks[0], re, { nowFn: function () { return 2000; } });
+      var first = sel2.next();
+      var stR = re.conceptStates[third.conceptId];
+      // Wie gemeldet kommt das Thema zuerst wieder (als andere Frage) – die Markierung bleibt aber an der Ursprungskarte
+      return first.conceptId === third.conceptId && first.slide.id !== third.slide.id &&
+        !isSlideMarked(stR, 'huh', first.slide.id) && isSlideMarked(stR, 'huh', third.slide.id);
+    });
+    test('v10.3 Alte Stände (Hä? pro Thema) werden auf eine Karte übertragen', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, createDemoDeckSource(), { activate: true }).deck;
+      var c = d.concepts[0];
+      ts.conceptStates[c.id] = { conceptId: c.id, stage: 1, huh: true, saved: true };
+      saveStore(ts, TEST_TMP_KEY);
+      var re = loadStore(TEST_TMP_KEY);
+      SafeStorage.removeItem(TEST_TMP_KEY);
+      var st = re.conceptStates[c.id];
+      var firstQuestion = c.slides.filter(function (s) { return s.type !== 'info'; })[0];
+      return markedSlideIds(st, 'huh').length === 1 && isSlideMarked(st, 'huh', firstQuestion.id) &&
+        markedSlideIds(st, 'saved').length === 1 && st.stage === 1;
+    });
+    test('v10.4 Gelöschte Karte nimmt ihre Hä?-Markierung mit', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(1), { activate: true }).deck;
+      var c = d.concepts[0], st = ensureConceptState(ts, c.id);
+      setSlideMark(st, 'huh', c.slides[0].id, true);
+      setSlideMark(st, 'huh', c.slides[1].id, true);
+      deleteSlideFromStore(ts, d, c.id, c.slides[0].id);
+      var st2 = ts.conceptStates[c.id];
+      return markedSlideIds(st2, 'huh').length === 1 && st2.huh === true;
+    });
+
+    test('v10.5 Zurück-Taste schließt immer die oberste Ebene (Schreibfeld → Editor → …)', function () {
+      var base = desiredNavDepth();
+      openEditor({ mode: 'card-new', deckId: '__NEW__', card: null });
+      var withEditor = desiredNavDepth();
+      var c1 = closeTopLayer();
+      var afterFirst = desiredNavDepth();
+      var composerClosedFirst = composerKey === null && isEditorOpen;
+      var c2 = closeTopLayer();
+      return withEditor === base + 2 && c1 && afterFirst === base + 1 && composerClosedFirst && c2 && !isEditorOpen && desiredNavDepth() === base;
+    });
+
+    // ---- v10: Belohnung, Farbe, Aufwärmer, Sprechblasen ----
+    function warmDeck(n, solidCount) {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(n), { activate: true }).deck;
+      for (var i = 0; i < solidCount; i++) {
+        var st = ensureConceptState(ts, d.concepts[i].id);
+        st.stage = 3; st.dueAt = 9e15; st.lastSeenAt = 1;
+      }
+      return { ts: ts, d: d };
+    }
+    test('v10.6 Kaltstart: mit Aufwärmer ist Karte 1 bzw. 2 eine leichte Frage aus einem sitzenden Thema', function () {
+      var ok = true;
+      [1, 2].forEach(function (at) {
+        var w = warmDeck(6, 2);
+        var sel = new FeedSelector(w.d, w.ts, { nowFn: function () { return 1000; }, warmups: true, warmupAtStart: at });
+        var a = sel.next(), b = sel.next();
+        var warm = at === 1 ? a : b, other = at === 1 ? b : a;
+        var st = w.ts.conceptStates[warm.conceptId];
+        ok = ok && warm.special === 'warmup' && st.stage === 3 && other.special !== 'warmup';
+      });
+      // ohne Aufwärmer beim Start: keiner in den ersten beiden Karten
+      var w0 = warmDeck(6, 2);
+      var sel0 = new FeedSelector(w0.d, w0.ts, { nowFn: function () { return 1000; }, warmups: true, warmupAtStart: 0 });
+      ok = ok && sel0.next().special !== 'warmup' && sel0.next().special !== 'warmup';
+      return ok && COLD_START_WARMUP_CHANCE === 0.6;
+    });
+    test('v10.7 Nach 2 falschen Antworten in Folge kommt ein Aufwärmer – er zählt nicht für den Lernstand', function () {
+      var w = warmDeck(6, 2);
+      var sel = new FeedSelector(w.d, w.ts, { nowFn: function () { return 1000; }, warmups: true });
+      var a = sel.next(); a.isPretest = false; sel.onAnswered(a, 'wrong');
+      var b = sel.next(); b.isPretest = false; sel.onAnswered(b, 'wrong');
+      var c = sel.next();
+      if (c.special !== 'warmup') return false;
+      var before = JSON.stringify(w.ts.conceptStates[c.conceptId]);
+      recordAttemptInStore(w.ts, { conceptId: c.conceptId, slideId: c.slide.id, type: c.slide.type, result: 'wrong', special: c.special, now: 1000, sessionId: 'v10_7' });
+      sel.onAnswered(c, 'wrong');
+      var st = w.ts.conceptStates[c.conceptId];
+      return st.stage === 3 && JSON.parse(before).stage === 3 && sel.wrongStreak === 0 && sel.next().special !== 'warmup';
+    });
+    test('v10.8 Gelegentliche Aufwärmer nur, wenn nichts fällig ist – ohne Kennzeichnung', function () {
+      // Nichts fällig (nur Neues): nach 8 bis 12 Slides ein Aufwärmer
+      var w = warmDeck(30, 2);
+      var sel = new FeedSelector(w.d, w.ts, { nowFn: function () { return 1000; }, warmups: true });
+      var warm = 0, firstAt = 0;
+      for (var i = 0; i < 14; i++) { var p = sel.next(); if (p.done) break; if (p.special === 'warmup') { warm++; if (!firstAt) firstAt = i + 1; } }
+      // Mit viel Neuem/Fälligem: kein gelegentlicher Aufwärmer
+      var w2 = warmDeck(30, 2);
+      w2.d.concepts.slice(2).forEach(function (c) {
+        var st = ensureConceptState(w2.ts, c.id);
+        st.stage = 1; st.dueAt = 1; st.lastSeenAt = 1;
+      });
+      var sel2 = new FeedSelector(w2.d, w2.ts, { nowFn: function () { return 1000; }, warmups: true });
+      var warm2 = 0;
+      for (var j = 0; j < 14; j++) { var q = sel2.next(); if (q.done) break; if (q.special === 'warmup') warm2++; }
+      return !SPECIAL_LABELS.warmup && warm2 === 0 && warm === 1 && firstAt >= 8 && firstAt <= 12;
+    });
+    test('v10.9 Farbe: jedes Thema verschiebt den Deckton leicht (höchstens ±27°), nicht alle gleich', function () {
+      var seen = {}, inRange = true;
+      for (var i = 0; i < 40; i++) {
+        var o = conceptHueOffset('concept_' + i);
+        if (Math.abs(o) > 27) inRange = false;
+        seen[o] = true;
+      }
+      return inRange && Object.keys(seen).length >= 4 && conceptHueOffset(null) === 0 && conceptHueOffset('x') === conceptHueOffset('x');
+    });
+    test('v10.10 Schätzfrage falsch: neutraler violetter Puls statt rot', function () {
+      var saved = pulseState.color.slice(), savedS = pulseState.strength;
+      pulseBokeh('neutral');
+      var c = pulseState.color.slice();
+      pulseState.color = saved; pulseState.strength = savedS;
+      return c[0] === 167 && c[1] === 139 && c[2] === 250;
+    });
+    test('v10.11 Checkpoint: Belohnung stärker bei echtem Fortschritt, Balken wächst von vorher auf jetzt', function () {
+      var t0 = checkpointTier({ answered: 0 }), t1 = checkpointTier({ answered: 4, correct: 2 }),
+          t2 = checkpointTier({ answered: 4, stageUps: 1 }), t3 = checkpointTier({ answered: 4, newlySolid: 2 });
+      var html = rewardStackHtml({ total: 10, solid: 1, building: 0, shaky: 0, never: 9 }, { total: 10, solid: 3, building: 1, shaky: 0, never: 6 });
+      var box = document.createElement('div');
+      box.innerHTML = checkpointHtml({ delta: { answered: 5, correct: 4, newlySolid: 2, stageUps: 0, newLearned: 0 },
+        progFrom: { total: 10, solid: 1, never: 9 }, progTo: { total: 10, solid: 3, never: 7 } });
+      var seg = box.querySelector('.cp-stack .seg-3');
+      return t0 === 0 && t1 === 1 && t2 === 2 && t3 === 2 &&
+        html.indexOf('width:10.00%') !== -1 && html.indexOf('data-to="30.00"') !== -1 &&
+        seg && seg.style.width === '10%' && seg.dataset.to === '30.00' &&
+        box.querySelector('.cp-count').dataset.to === '2' && box.textContent.indexOf('sitzen neu') !== -1;
+    });
+    test('v10.12 „Für heute geschafft“ erscheint nur nach echtem Lernen und spielt die Belohnung einmal', function () {
+      var savedStats = sessionStats;
+      sessionStats = Object.assign(createSessionStats(), { answered: 6, correct: 5, newlySolid: 1 });
+      var item = { slide: { id: 'x', type: 'feed_idle' }, resolved: true, dayDone: true, deferredCount: 0,
+        progFrom: { total: 4, solid: 1, never: 3 }, progTo: { total: 4, solid: 2, never: 2 }, delta: { newlySolid: 1 } };
+      var el = document.createElement('div');
+      el.innerHTML = idleHtml(item);
+      var text = el.textContent;
+      var calm = document.createElement('div');
+      calm.innerHTML = idleHtml({ slide: { id: 'y', type: 'feed_idle' }, resolved: true, dayDone: false, deferredCount: 0 });
+      var savedGather = gather.strength;
+      var tier = celebrateItem(item, el), again = celebrateItem(item, el);
+      gather.strength = savedGather;
+      sessionStats = savedStats;
+      return text.indexOf('Für heute geschafft.') !== -1 && !el.querySelector('.cp-reward') === false &&
+        calm.textContent.indexOf('Gerade nichts fällig') !== -1 && !calm.querySelector('.cp-reward') &&
+        tier === 3 && again === 0 && el.classList.contains('is-celebrated') &&
+        el.querySelector('.seg-3').style.width === '50%';
+    });
+    test('v10.13 Eigene Kommentare als Sprechblase; Bearbeiten/Löschen erst nach „⋯“, Löschen fragt nach', function () {
+      var slide = currentCommentSlide();
+      if (!slide) return false;
+      var note = addUserComment(store, slide.id, 'Testblase v10.13');
+      openNoteActionsId = null; pendingNoteDeleteId = null;
+      renderComments();
+      var row = commentsListEl.querySelector('[data-note-id="' + note.id + '"]');
+      var closedOk = row && row.classList.contains('is-own') && row.querySelector('.comment-bubble') && !row.querySelector('[data-del-note]');
+      toggleNoteActions(note.id);
+      row = commentsListEl.querySelector('[data-note-id="' + note.id + '"]');
+      var del = row.querySelector('[data-del-note]');
+      var openOk = del && row.querySelector('[data-edit-note]') && row.querySelector('.comment-bubble.is-open');
+      del.click();
+      row = commentsListEl.querySelector('[data-note-id="' + note.id + '"]');
+      var confirmBtn = row && row.querySelector('[data-del-note].is-confirm');
+      var askOk = confirmBtn && confirmBtn.textContent.indexOf('Wirklich') !== -1;
+      confirmBtn.click();
+      var gone = !commentsListEl.querySelector('[data-note-id="' + note.id + '"]');
+      return Boolean(closedOk && openOk && askOk && gone);
+    });
+
     renderTestResult(resCEl, 'C-Tests', checks);
     return checks;
   }
@@ -7687,6 +8278,7 @@
     try {
       resizeBokeh();
       drawBokehFrame();
+      if (window.history && history.replaceState) history.replaceState({ brainfeed: true, depth: 0 }, '');
       initializeStore();
       buildFeed('feed', false);
       // Themenfarbe sofort setzen; nur die Ordnung des Nebels baut sich sichtbar auf
