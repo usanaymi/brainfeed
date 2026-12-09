@@ -1604,3 +1604,30 @@ html, body, button, input, textarea, select { font-family: 'Inter', system-ui, -
 
 /* Versteckte Knöpfe bleiben versteckt (.ui-btn setzt sonst display) */
 .ui-btn[hidden] { display: none; }
+
+
+/* =========================================================================
+   v11 · KI-IMPORT: Vorschau und manueller Weg
+   ========================================================================= */
+.ai-preview[hidden] { display: none; }
+.ai-preview { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 14px; background: rgba(0, 0, 0, 0.28); border: 1px solid rgba(167, 139, 250, 0.3); }
+.ai-preview-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.ai-preview-title { font-size: 14.5px; color: var(--text); }
+.ai-preview-stats { font-size: 12px; font-weight: 700; color: #c4b5fd; white-space: nowrap; }
+.ai-preview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 280px; overflow-y: auto; }
+.ai-preview-item { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 10px; cursor: pointer; }
+.ai-preview-item:hover { background: rgba(255, 255, 255, 0.05); }
+.ai-preview-item input { width: 18px; height: 18px; flex: 0 0 18px; accent-color: #a78bfa; }
+.ai-preview-name { flex: 1; min-width: 0; font-size: 13px; color: var(--text); }
+.ai-preview-count { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; }
+.ai-preview-note { margin: 0; font-size: 12px; line-height: 1.45; color: #fcd34d; }
+.ai-preview-note[hidden] { display: none; }
+.ai-preview-actions { display: flex; gap: 8px; }
+.ai-preview-actions .ui-btn { flex: 1; }
+#aiAcceptBtn:disabled { opacity: 0.55; }
+.manual-import { border-radius: 14px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.03); }
+.manual-import > summary { cursor: pointer; padding: 12px 14px; font-size: 12.5px; font-weight: 700; color: var(--text-muted); list-style: none; }
+.manual-import > summary::-webkit-details-marker { display: none; }
+.manual-import > summary::before { content: '▸ '; }
+.manual-import[open] > summary::before { content: '▾ '; }
+.manual-import > .step-section { border: none; background: none; }

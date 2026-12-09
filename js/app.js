@@ -6646,19 +6646,13 @@
       refreshImportUI();
       targetDeckSelectEl.value = res.deck.id;
       syncImportTargetUI();
-      var viaAi = Boolean(aiSession);
       showImportBox('info',
         pluralKonzept(res.addedConcepts.length) + ' in „' + res.deck.title + '“ übernommen' + skippedTxt + '. Noch offen: ' + val.pending.length + '.',
-        [viaAi
-          ? '<li>Tippe oben auf „Weitere Themen erstellen“ – das Ziel-Deck ist schon eingestellt.</li>'
-          : '<li>Schreib der KI „weiter“ (Knopf unten kopiert die Nachricht) und füge die nächste Antwort hier ein – das Ziel-Deck ist schon eingestellt.</li>']
+        ['<li>Schreib der KI „weiter“ (Knopf unten kopiert die Nachricht) und füge die nächste Antwort hier ein – das Ziel-Deck ist schon eingestellt.</li>']
           .concat(val.pending.map(function (c) { return '<li>' + escapeHtml('… ' + c.title) + '</li>'; })),
-        { next: !viaAi });
-      aiAfterImport(val.pending.length);
-      if (viaAi) aiContinueBtn.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+        { next: true });
       return;
     }
-    aiAfterImport(0);
     closeModal();
     showToast(res.appended
       ? (pluralKonzept(res.addedConcepts.length) + ' angehängt' + skippedTxt)
@@ -6667,19 +6661,53 @@
 
 
   // =========================================================================
-  // v11: KI-IMPORT – Fotos/PDF → Karten über den BrainFeed-Server
+  // v11: KI-IMPORT – Fotos/PDF → fertiges Deck über den BrainFeed-Server
   // =========================================================================
   /*
-   * Die App schickt Fotos (verkleinert) oder PDFs zusammen mit dem Import-Prompt an den eigenen Server.
-   * Der prüft Einladungscode und Monatslimit und fragt die KI. Die Antwort landet im JSON-Feld darunter
-   * und läuft durch die gewohnte Prüfung („Prüfen & Importieren“) – nichts kommt ungeprüft ins Deck.
+   * Ein Knopf, ein Deck: Die App schickt Fotos (verkleinert) oder PDFs einmal an den eigenen Server.
+   * Der lässt die KI erst die Themen gliedern, dann die Karten in kleinen Paketen bauen, und schickt ein
+   * fertiges Deck zurück. Die App prüft jedes Thema einzeln (fehlerhafte fallen heraus) und zeigt eine
+   * Vorschau – erst „Ins Deck übernehmen“ legt die Karten an.
    */
   var AI_MAX_FILES = 30;
   var AI_MAX_PAGES = 30;
   var AI_MAX_PDF_BYTES = 15 * 1024 * 1024;
   var AI_IMAGE_MAX_SIDE = 1568;
-  var AI_PHOTO_HINT = 'Die angehängten Dateien (Fotos oder PDF) sind das Skript – Fotos in der Reihenfolge der Seiten. ' +
+  var AI_SOURCE_HINT = 'Die angehängten Dateien (Fotos oder PDF) sind das Skript – Fotos in der Reihenfolge der Seiten. ' +
     'Ist keine Seitenzahl erkennbar, nenne als Skriptstelle „Foto N“ (N = Nummer des Bildes).';
+
+  var AI_OUTLINE_PROMPT = [
+    'Erstelle die Gliederung für ein Lerndeck der App BrainFeed.',
+    AI_SOURCE_HINT,
+    'Lies das Skript vollständig und liste ALLE prüfungsrelevanten Konzepte – je Konzept ein abgegrenzter Gedanke, den man abfragen kann. ' +
+      'Lass Organisatorisches, Gliederung und Literaturlisten weg. Höchstens 60 Konzepte; fasse Kleinigkeiten zusammen.',
+    'Gib zu jedem Konzept die genaue Skriptstelle an (Kapitel und Seite).',
+    'Antworte AUSSCHLIESSLICH mit gültigem JSON, ohne Erklärtext:',
+    '{ "title": "Kurzer Titel des Decks", "conceptList": [ { "id": "c1", "title": "Konzeptname", "sourceRef": "Kap. 1.1, S. 3" } ] }'
+  ].join('\n');
+
+  /** Regeln und Konzept-Schema kommen aus dem bewährten Import-Prompt – so gibt es nur eine Quelle. */
+  var AI_CARDS_PROMPT = (function () {
+    var rules = IMPORT_PROMPT.slice(IMPORT_PROMPT.indexOf('PFLICHTREGELN:'), IMPORT_PROMPT.indexOf('SCHEMA:')).trim();
+    var from = IMPORT_PROMPT.indexOf('\n', IMPORT_PROMPT.indexOf('"concepts": [')) + 1;
+    var schema = IMPORT_PROMPT.slice(from, IMPORT_PROMPT.indexOf('\n  ],\n  "remaining"'));
+    return [
+      'Erstelle Lernkarten für die App BrainFeed aus dem angehängten Skript.',
+      AI_SOURCE_HINT,
+      'Erstelle die Slides NUR für diese Konzepte (gleiche "id", "title" und "sourceRef"):',
+      '{{KONZEPTE}}',
+      'Antworte AUSSCHLIESSLICH mit gültigem JSON, ohne Erklärtext.',
+      '',
+      rules,
+      '',
+      'SCHEMA:',
+      '{',
+      '  "concepts": [',
+      schema,
+      '  ]',
+      '}'
+    ].join('\n');
+  })();
 
   var aiCodeInputEl = document.getElementById('aiCodeInput');
   var aiServerWrapEl = document.getElementById('aiServerWrap');
@@ -6692,14 +6720,24 @@
   var aiConsentInputEl = document.getElementById('aiConsentInput');
   var aiGenerateBtn = document.getElementById('aiGenerateBtn');
   var aiStatusEl = document.getElementById('aiStatus');
-  var aiContinueBtn = document.getElementById('aiContinueBtn');
   var aiQuotaEl = document.getElementById('aiQuota');
+  var aiPreviewEl = document.getElementById('aiPreview');
+  var aiPreviewTitleEl = document.getElementById('aiPreviewTitle');
+  var aiPreviewStatsEl = document.getElementById('aiPreviewStats');
+  var aiPreviewListEl = document.getElementById('aiPreviewList');
+  var aiPreviewNoteEl = document.getElementById('aiPreviewNote');
+  var aiTargetSelectEl = document.getElementById('aiTargetSelect');
+  var aiTitleWrapEl = document.getElementById('aiTitleWrap');
+  var aiTitleInputEl = document.getElementById('aiTitleInput');
+  var aiDiscardBtn = document.getElementById('aiDiscardBtn');
+  var aiAcceptBtn = document.getElementById('aiAcceptBtn');
 
   var aiFiles = [];        // { name, kind: 'image'|'pdf', mediaType, data (base64), pages, thumb }
-  var aiSession = null;    // { files, history, lastText } – für „Weitere Themen erstellen“
-  var aiPendingCount = 0;
+  var aiResult = null;     // { parsed, dropped } – geprüftes Deck für die Vorschau
   var aiBusy = false;
   var aiQuota = null;      // { used, limit, month }
+  var aiTimer = null;
+  var aiStartedAt = 0;
 
   function aiServerUrl() { return String(AI_SERVER_URL || settings.aiServer || '').trim().replace(/\/+$/, ''); }
   function aiReady() { return Boolean(aiServerUrl() && settings.aiCode); }
@@ -6711,15 +6749,13 @@
     return m && m.length ? m.length : 1;
   }
 
-  function aiBuildPrompt() { return AI_PHOTO_HINT + '\n\n' + IMPORT_PROMPT; }
-
-  /** Nur das Nötigste geht an den Server: Code, Prompt, Dateien (ohne Namen/Vorschaubild), ggf. Verlauf. */
-  function aiBuildPayload(files, history) {
+  /** Nur das Nötigste geht an den Server: Code, die beiden Aufträge, Dateien (ohne Namen/Vorschaubild). */
+  function aiBuildPayload(files) {
     return {
       code: settings.aiCode,
-      prompt: aiBuildPrompt(),
-      files: files.map(function (f) { return { mediaType: f.mediaType, data: f.data }; }),
-      history: history || []
+      outlinePrompt: AI_OUTLINE_PROMPT,
+      cardsPrompt: AI_CARDS_PROMPT,
+      files: files.map(function (f) { return { mediaType: f.mediaType, data: f.data }; })
     };
   }
 
@@ -6746,6 +6782,8 @@
       case 'ai_rejected': return 'Die KI konnte die Datei nicht verarbeiten' + (b.message ? ': ' + b.message : '.');
       case 'empty_answer': return 'Die KI hat nichts zurückgegeben – bitte nochmal versuchen.';
       case 'not_configured': return 'Der Server ist noch nicht fertig eingerichtet (Schlüssel oder Speicher fehlt).';
+      case 'no_concepts': return 'Die KI hat in den Dateien keine Lerninhalte gefunden. Es wurden keine Seiten berechnet.';
+      case 'generation_failed': return 'Die KI konnte keine Karten erstellen – bitte nochmal versuchen. Es wurden keine Seiten berechnet.';
       case 'bad_file_type': return 'Dieses Dateiformat geht nicht – bitte Foto (JPG/PNG) oder PDF.';
     }
     return 'Fehler beim KI-Server (' + status + ').';
@@ -6756,6 +6794,11 @@
     aiStatusEl.textContent = text || '';
   }
 
+  function aiElapsed() {
+    var sec = Math.max(0, Math.round((Date.now() - aiStartedAt) / 1000));
+    return Math.floor(sec / 60) + ':' + ('0' + (sec % 60)).slice(-2);
+  }
+
   function aiSyncUI() {
     aiServerWrapEl.style.display = AI_SERVER_URL ? 'none' : '';
     var pages = aiPages();
@@ -6763,9 +6806,7 @@
     aiGenerateBtn.textContent = aiBusy ? 'KI arbeitet …' : (aiFiles.length ? 'Karten erstellen (' + pages + (pages === 1 ? ' Seite)' : ' Seiten)') : 'Karten erstellen');
     aiCameraBtn.disabled = aiBusy;
     aiPickBtn.disabled = aiBusy;
-    aiContinueBtn.hidden = !(aiSession && aiPendingCount > 0);
-    aiContinueBtn.disabled = aiBusy;
-    aiContinueBtn.textContent = 'Weitere Themen erstellen (' + aiPendingCount + ' offen)';
+    aiPreviewEl.hidden = !aiResult;
     aiQuotaEl.textContent = aiQuotaText(aiQuota);
   }
 
@@ -6835,8 +6876,6 @@
   function aiAddFiles(fileList) {
     var list = Array.prototype.slice.call(fileList || []);
     if (!list.length) return;
-    aiSession = null;
-    aiPendingCount = 0;
     aiSetStatus('busy', 'Bereite ' + list.length + (list.length === 1 ? ' Datei' : ' Dateien') + ' vor …');
     var chain = Promise.resolve();
     var problems = [];
@@ -6878,62 +6917,154 @@
     }).catch(function () { aiSyncUI(); return null; });
   }
 
-  function aiGenerate(continuation) {
+  /**
+   * Fehlertolerant prüfen: Besteht das ganze Deck die Prüfung, wird es so genommen. Sonst wird jedes Thema
+   * einzeln geprüft – fehlerhafte fallen heraus (mit Namen), der Rest kommt durch.
+   */
+  function aiPrepareDeck(deck) {
+    if (!deck || !Array.isArray(deck.concepts)) return { parsed: null, dropped: [] };
+    var list = Array.isArray(deck.conceptList) ? deck.conceptList : [];
+    function entryFor(c) {
+      for (var i = 0; i < list.length; i++) if (list[i] && list[i].id === c.id) return list[i];
+      return { id: c.id, title: c.title, sourceRef: c.sourceRef || 'Skript' };
+    }
+    var whole = ImportValidator.validateFullImport(JSON.stringify({ title: deck.title, conceptList: list, concepts: deck.concepts, remaining: '' }));
+    if (whole.ok) return { parsed: whole.parsed, dropped: [] };
+    var keep = [], dropped = [];
+    deck.concepts.forEach(function (c) {
+      if (!c || typeof c !== 'object') return;
+      var one = ImportValidator.validateFullImport(JSON.stringify({ title: deck.title, conceptList: [entryFor(c)], concepts: [c], remaining: '' }));
+      if (one.ok) keep.push(c); else dropped.push(String(c.title || c.id || 'Thema'));
+    });
+    if (!keep.length) return { parsed: null, dropped: dropped };
+    var rest = ImportValidator.validateFullImport(JSON.stringify({ title: deck.title, conceptList: keep.map(entryFor), concepts: keep, remaining: '' }));
+    return { parsed: rest.ok ? rest.parsed : null, dropped: dropped };
+  }
+
+  function aiCountSlides(concepts) {
+    return concepts.reduce(function (n, c) { return n + ((c.slides || []).length); }, 0);
+  }
+
+  function aiCheckedConcepts() {
+    if (!aiResult) return [];
+    var boxes = aiPreviewListEl.querySelectorAll('[data-ai-concept]');
+    var out = [];
+    for (var i = 0; i < boxes.length; i++) if (boxes[i].checked) out.push(aiResult.parsed.concepts[Number(boxes[i].dataset.aiConcept)]);
+    return out;
+  }
+
+  function aiUpdatePreviewStats() {
+    var chosen = aiCheckedConcepts();
+    var n = chosen.length, k = aiCountSlides(chosen);
+    aiPreviewStatsEl.textContent = n + (n === 1 ? ' Thema' : ' Themen') + ' · ' + k + (k === 1 ? ' Karte' : ' Karten');
+    aiAcceptBtn.disabled = n === 0;
+  }
+
+  function aiSyncTarget() {
+    aiTitleWrapEl.style.display = aiTargetSelectEl.value === '__NEW__' ? '' : 'none';
+  }
+
+  function aiShowPreview() {
+    var p = aiResult.parsed;
+    aiPreviewTitleEl.textContent = p.title || 'Neues Deck';
+    aiPreviewListEl.innerHTML = p.concepts.map(function (c, i) {
+      var k = (c.slides || []).length;
+      return '<li><label class="ai-preview-item"><input type="checkbox" data-ai-concept="' + i + '" checked />' +
+        '<span class="ai-preview-name">' + escapeHtml(c.title || ('Thema ' + (i + 1))) + '</span>' +
+        '<span class="ai-preview-count">' + k + (k === 1 ? ' Karte' : ' Karten') + '</span></label></li>';
+    }).join('');
+    var d = aiResult.dropped;
+    aiPreviewNoteEl.textContent = d.length
+      ? (d.length === 1 ? '1 Thema' : d.length + ' Themen') + ' konnte die KI nicht sauber erstellen und wurde weggelassen: ' + d.join(', ') + '.'
+      : '';
+    aiPreviewNoteEl.hidden = !d.length;
+    var opts = '<option value="__NEW__">Neues Deck</option>';
+    for (var i = 0; i < store.decks.length; i++) {
+      opts += '<option value="' + escapeHtml(store.decks[i].id) + '">An bestehendes Deck anhängen: ' + escapeHtml(store.decks[i].title) + '</option>';
+    }
+    aiTargetSelectEl.innerHTML = opts;
+    aiTargetSelectEl.value = '__NEW__';
+    aiTitleInputEl.value = p.title || '';
+    aiSyncTarget();
+    aiUpdatePreviewStats();
+    aiSyncUI();
+  }
+
+  function aiGenerate() {
     if (aiBusy) return;
     if (!aiServerUrl()) { aiSetStatus('error', 'Bitte zuerst die Server-Adresse eintragen.'); return; }
     if (!settings.aiCode) { aiSetStatus('error', 'Bitte zuerst deinen Einladungscode eingeben.'); aiCodeInputEl.focus(); return; }
     if (!settings.aiConsent) { aiSetStatus('error', 'Bitte erst den Datenschutz-Hinweis bestätigen (Häkchen).'); return; }
-    var files, history;
-    if (continuation) {
-      if (!aiSession) return;
-      files = aiSession.files;
-      history = aiSession.history.concat([{ assistant: aiSession.lastText, user: NEXT_PROMPT }]);
-    } else {
-      if (!aiFiles.length) { aiSetStatus('error', 'Erst ein Foto aufnehmen oder eine Datei wählen.'); return; }
-      files = aiFiles.slice();
-      history = [];
-    }
+    if (!aiFiles.length) { aiSetStatus('error', 'Erst ein Foto aufnehmen oder eine Datei wählen.'); return; }
+    var files = aiFiles.slice();
+    aiResult = null;
     aiBusy = true;
+    aiStartedAt = Date.now();
+    var busyText = function () { return 'Die KI liest dein Dokument und erstellt Karten … ' + aiElapsed() + ' · Bitte die App so lange offen lassen.'; };
+    aiSetStatus('busy', busyText());
+    clearInterval(aiTimer);
+    aiTimer = setInterval(function () { if (aiBusy) aiSetStatus('busy', busyText()); }, 1000);
     aiSyncUI();
-    aiSetStatus('busy', continuation
-      ? 'Die KI erstellt die nächsten Themen … das dauert meist unter einer Minute.'
-      : 'Die KI liest ' + aiPages(files) + (aiPages(files) === 1 ? ' Seite' : ' Seiten') + ' und erstellt Karten … das dauert meist 30 Sekunden bis 2 Minuten.');
-    aiPost('/generate', aiBuildPayload(files, history)).then(function (r) {
+    aiPost('/deck', aiBuildPayload(files)).then(function (r) {
       aiBusy = false;
+      clearInterval(aiTimer);
       var b = r.body || {};
       if (b.quota) aiQuota = b.quota;
-      if (r.status === 200 && b.ok && typeof b.text === 'string') {
-        aiSession = { files: files, history: history, lastText: b.text };
-        aiPendingCount = 0;
-        if (!continuation) { aiFiles = []; aiRenderFiles(); }
-        setImportText(b.text, '');
-        reviewedImportText = null;
-        aiSetStatus(b.truncated ? 'error' : 'ok', b.truncated
-          ? 'Die Antwort wurde abgeschnitten – versuch es mit weniger Seiten auf einmal.'
-          : 'Fertig – prüfe die Karten unten und tippe „Prüfen & Importieren“.');
-        importSlidesBtn.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+      if (r.status === 200 && b.ok && b.deck) {
+        var prep = aiPrepareDeck(b.deck);
+        var skipped = (b.stats && b.stats.skipped) || [];
+        if (!prep.parsed) {
+          aiSetStatus('error', 'Die KI hat keine brauchbaren Karten geliefert – bitte nochmal versuchen.');
+        } else {
+          aiResult = { parsed: prep.parsed, dropped: skipped.concat(prep.dropped) };
+          aiFiles = [];
+          aiRenderFiles();
+          aiShowPreview();
+          aiSetStatus('ok', 'Fertig nach ' + aiElapsed() + ' – wähle aus, was ins Deck soll.');
+          aiPreviewEl.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+        }
       } else {
         aiSetStatus('error', aiErrorMessage(r.status, b));
       }
       aiSyncUI();
     }).catch(function () {
       aiBusy = false;
-      aiSetStatus('error', 'Keine Verbindung zum KI-Server. Bist du online?');
+      clearInterval(aiTimer);
+      aiSetStatus('error', 'Keine Verbindung zum KI-Server. Bist du online? Es wurden keine Seiten berechnet.');
       aiSyncUI();
     });
   }
 
-  /** Nach „Prüfen & Importieren“: bei offenen Themen den Weiter-Knopf zeigen, sonst die KI-Sitzung beenden. */
-  function aiAfterImport(pendingCount) {
-    if (!aiSession) return;
-    aiPendingCount = pendingCount;
-    if (!pendingCount) {
-      aiSession = null;
-      aiSetStatus('ok', 'Alles übernommen.');
-    } else {
-      aiSetStatus('ok', 'Teil übernommen – noch ' + pendingCount + (pendingCount === 1 ? ' Thema' : ' Themen') + ' offen.');
-    }
+  function aiAccept() {
+    if (!aiResult) return;
+    var chosen = aiCheckedConcepts();
+    if (!chosen.length) { showToast('Mindestens ein Thema auswählen'); return; }
+    var ids = {};
+    chosen.forEach(function (c) { ids[c.id] = true; });
+    var p = aiResult.parsed;
+    var deck = Object.assign({}, p, {
+      concepts: chosen,
+      conceptList: (p.conceptList || []).filter(function (e) { return ids[e.id]; })
+    });
+    var target = aiTargetSelectEl.value;
+    var isNew = target === '__NEW__';
+    var col = isNew && focusCollectionId && findCollection(store, focusCollectionId) ? focusCollectionId : null;
+    var res = importDeckIntoStore(store, deck, {
+      titleOverride: isNew ? aiTitleInputEl.value.trim() : '',
+      appendToDeckId: isNew ? null : target,
+      collectionId: col,
+      activate: true
+    });
+    saveStore(store, STORE_KEY);
+    feedDirty = true;
+    aiResult = null;
+    aiSetStatus('', '');
     aiSyncUI();
+    closeModal();
+    var n = res.addedConcepts.length;
+    showToast(res.appended
+      ? (n + (n === 1 ? ' Thema' : ' Themen') + ' an „' + res.deck.title + '“ angehängt')
+      : ('Deck „' + res.deck.title + '“ mit ' + n + (n === 1 ? ' Thema' : ' Themen') + ' im Feed'));
   }
 
   aiCodeInputEl.value = settings.aiCode;
@@ -6965,8 +7096,11 @@
     aiFiles.splice(Number(btn.dataset.aiRemove), 1);
     aiRenderFiles();
   });
-  aiGenerateBtn.addEventListener('click', function () { aiGenerate(false); });
-  aiContinueBtn.addEventListener('click', function () { aiGenerate(true); });
+  aiGenerateBtn.addEventListener('click', aiGenerate);
+  aiPreviewListEl.addEventListener('change', aiUpdatePreviewStats);
+  aiTargetSelectEl.addEventListener('change', aiSyncTarget);
+  aiDiscardBtn.addEventListener('click', function () { aiResult = null; aiSetStatus('', ''); aiSyncUI(); });
+  aiAcceptBtn.addEventListener('click', aiAccept);
   aiSyncUI();
 
   // A: Neue Karte aus dem Deck-Panel – Ziel ist das gewählte Deck bzw. „Eigene Karten“
@@ -8619,16 +8753,63 @@
         '3 0 obj << /Type /Page >> 4 0 obj << /Type/Page >> 5 0 obj <</Type /Page/Parent 2 0 R>>';
       return countPdfPagesFromBinary(pdf) === 3 && countPdfPagesFromBinary('kein pdf') === 1;
     });
-    test('v11.2 Anfrage an den Server: nur Code, Prompt (mit Foto-Hinweis), Dateien und Verlauf', function () {
+    test('v11.2 Anfrage an den Server: Code, Gliederungs- und Karten-Auftrag, Dateien ohne Namen', function () {
       var saved = settings.aiCode;
       settings.aiCode = 'TEST-CODE';
-      var p = aiBuildPayload([{ name: 'geheim.jpg', thumb: 'data:x', kind: 'image', mediaType: 'image/jpeg', data: 'QUJD', pages: 1 }],
-        [{ assistant: '{}', user: NEXT_PROMPT }]);
+      var p = aiBuildPayload([{ name: 'geheim.jpg', thumb: 'data:x', kind: 'image', mediaType: 'image/jpeg', data: 'QUJD', pages: 1 }]);
       settings.aiCode = saved;
       var f = p.files[0];
-      return p.code === 'TEST-CODE' && p.prompt.indexOf('Foto N') !== -1 && p.prompt.indexOf(IMPORT_PROMPT) !== -1 &&
-        Object.keys(f).sort().join(',') === 'data,mediaType' && f.data === 'QUJD' && p.history.length === 1 &&
-        JSON.stringify(p).indexOf('geheim') === -1;
+      return p.code === 'TEST-CODE' && Object.keys(p).sort().join(',') === 'cardsPrompt,code,files,outlinePrompt' &&
+        p.outlinePrompt.indexOf('conceptList') !== -1 && p.outlinePrompt.indexOf('Foto N') !== -1 &&
+        p.cardsPrompt.indexOf('{{KONZEPTE}}') !== -1 &&
+        Object.keys(f).sort().join(',') === 'data,mediaType' && f.data === 'QUJD' && JSON.stringify(p).indexOf('geheim') === -1;
+    });
+    test('v11.5 Karten-Auftrag übernimmt Regeln und Schema aus dem Import-Prompt (eine Quelle)', function () {
+      var c = AI_CARDS_PROMPT;
+      return c.indexOf('PFLICHTREGELN:') !== -1 && c.indexOf('KLAUSURNAHE AUFGABEN') !== -1 &&
+        c.indexOf('"type": "recall"') !== -1 && c.indexOf('"type": "tap_error"') !== -1 &&
+        c.indexOf('"remaining"') === -1 && c.indexOf('"conceptList"') === -1 && /"concepts": \[\n    \{/.test(c);
+    });
+    function aiTestDeck(n) {
+      var concepts = [];
+      for (var i = 1; i <= n; i++) {
+        concepts.push({ id: 'c' + i, title: 'Thema ' + i, sourceRef: 'Kap. ' + i, slides: [
+          { id: 'c' + i + 's1', type: 'info', text: 'Kernpunkt ' + i, subtext: 'Erklärung.', sourceRef: 'Kap. ' + i },
+          { id: 'c' + i + 's2', type: 'swipe', text: 'Aussage ' + i + '.', is_bullshit: false, fix: 'Stimmt so.', sourceRef: 'Kap. ' + i },
+          { id: 'c' + i + 's3', type: 'recall', prompt: 'Erkläre ' + i + '?', answer: 'Antwort ' + i + '.', keypoints: ['Punkt A', 'Punkt B'], sourceRef: 'Kap. ' + i }
+        ] });
+      }
+      return { title: 'T', conceptList: concepts.map(function (c) { return { id: c.id, title: c.title, sourceRef: c.sourceRef }; }), concepts: concepts };
+    }
+    test('v11.6 Fehlertolerant: ein kaputtes Thema fällt heraus, der Rest kommt ins Deck', function () {
+      var src = aiTestDeck(3), good = src.concepts, list = src.conceptList;
+      var broken = JSON.parse(JSON.stringify(good[1]));
+      broken.slides = broken.slides.filter(function (sl) { return sl.type === 'info'; });
+      var r = aiPrepareDeck({ title: 'T', conceptList: list, concepts: [good[0], broken, good[2]] });
+      var all = aiPrepareDeck({ title: 'T', conceptList: list, concepts: good });
+      return r.parsed && r.parsed.concepts.length === 2 && r.dropped.length === 1 && r.dropped[0] === good[1].title &&
+        all.parsed && all.parsed.concepts.length === 3 && all.dropped.length === 0 && aiPrepareDeck(null).parsed === null;
+    });
+    test('v11.7 Vorschau: abgewählte Themen bleiben draußen, neues Deck mit eigenem Namen', function () {
+      var src = aiTestDeck(3);
+      var prep = aiPrepareDeck({ title: 'Vorschau-Test', conceptList: src.conceptList, concepts: src.concepts });
+      var before = store.decks.length, wasOpen = isModalOpen;
+      aiResult = { parsed: prep.parsed, dropped: ['Kaputtes Thema'] };
+      aiShowPreview();
+      var statsAll = aiPreviewStatsEl.textContent;
+      aiPreviewListEl.querySelector('[data-ai-concept="1"]').checked = false;
+      aiUpdatePreviewStats();
+      var statsTwo = aiPreviewStatsEl.textContent;
+      var note = aiPreviewNoteEl.textContent;
+      aiTitleInputEl.value = 'Vorschau-Test (bitte löschen)';
+      aiAccept();
+      var deck = store.decks[store.decks.length - 1];
+      var ok = store.decks.length === before + 1 && deck.title === 'Vorschau-Test (bitte löschen)' && deck.concepts.length === 2 &&
+        /^3 Themen/.test(statsAll) && /^2 Themen/.test(statsTwo) && aiPreviewEl.hidden && /Kaputtes Thema/.test(note);
+      deleteDeckFromStore(store, deck.id);
+      saveStore(store, STORE_KEY);
+      if (wasOpen && !isModalOpen) openModal('tests');
+      return ok;
     });
     test('v11.3 Verständliche Fehlermeldungen (Code, Limit, Überlastung, Ablehnung)', function () {
       var lim = aiErrorMessage(429, { error: 'limit_reached', quota: { used: 48, limit: 50 }, cost: 5 });

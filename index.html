@@ -19,7 +19,7 @@
   <link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192" />
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="css/styles.css?v=11-4" />
+  <link rel="stylesheet" href="css/styles.css?v=11-5" />
 </head>
 <body>
   <div id="app">
@@ -276,8 +276,32 @@
 
             <button id="aiGenerateBtn" type="button" class="ui-btn ui-btn-primary">Karten erstellen</button>
             <div id="aiStatus" class="ai-status" aria-live="polite"></div>
-            <button id="aiContinueBtn" type="button" class="ui-btn ui-btn-secondary" hidden>Weitere Themen erstellen</button>
+
+            <!-- Vorschau: erst hier entscheidet man, was ins Deck kommt -->
+            <div id="aiPreview" class="ai-preview" hidden>
+              <div class="ai-preview-head">
+                <strong id="aiPreviewTitle" class="ai-preview-title"></strong>
+                <span id="aiPreviewStats" class="ai-preview-stats"></span>
+              </div>
+              <ul id="aiPreviewList" class="ai-preview-list"></ul>
+              <p id="aiPreviewNote" class="ai-preview-note"></p>
+              <div class="field-group">
+                <label for="aiTargetSelect" class="field-label">Wohin?</label>
+                <select id="aiTargetSelect" class="field-select"></select>
+              </div>
+              <div id="aiTitleWrap" class="field-group">
+                <label for="aiTitleInput" class="field-label">Name des Decks</label>
+                <input id="aiTitleInput" class="field-input" type="text" />
+              </div>
+              <div class="ai-preview-actions">
+                <button id="aiDiscardBtn" type="button" class="ui-btn ui-btn-secondary">Verwerfen</button>
+                <button id="aiAcceptBtn" type="button" class="ui-btn ui-btn-primary">Ins Deck übernehmen</button>
+              </div>
+            </div>
           </div>
+
+          <details class="manual-import">
+            <summary>Ohne Einladungscode: mit einer eigenen KI (Prompt kopieren, Antwort einfügen)</summary>
 
           <div class="step-section">
             <div class="step-header">
@@ -328,6 +352,7 @@
 
             <button id="importSlidesBtn" type="button" class="ui-btn ui-btn-primary">Prüfen &amp; Importieren</button>
           </div>
+          </details>
         </div>
 
         <!-- TAB 3: TESTS (A1-A5) -->
@@ -402,7 +427,7 @@
     </div>
   </div>
 
-  <script src="js/app.js?v=11-4"></script>
-  <script src="js/pwa.js?v=11-4" defer></script>
+  <script src="js/app.js?v=11-5"></script>
+  <script src="js/pwa.js?v=11-5" defer></script>
 </body>
 </html>
