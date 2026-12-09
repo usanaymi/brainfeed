@@ -19,7 +19,7 @@
   <link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192" />
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="css/styles.css?v=11-5" />
+  <link rel="stylesheet" href="css/styles.css?v=11-6" />
 </head>
 <body>
   <div id="app">
@@ -240,6 +240,32 @@
               <button id="vibrationToggleBtn" type="button" class="switch-btn" role="switch" aria-checked="true"><span></span></button>
             </div>
           </div>
+
+          <!-- v11: Erinnerungen per Push -->
+          <div id="pushBox" class="panel-section">
+            <span class="panel-section-title">Erinnerungen</span>
+            <div class="toggle-row">
+              <span>Erinnerungen aufs Handy</span>
+              <button id="pushToggleBtn" type="button" class="switch-btn" role="switch" aria-checked="false" aria-label="Erinnerungen aufs Handy"><span></span></button>
+            </div>
+            <div id="pushOptions" class="push-options" hidden>
+              <div class="toggle-row">
+                <label for="pushHourSelect">Uhrzeit</label>
+                <select id="pushHourSelect" class="field-select push-hour"></select>
+              </div>
+              <div class="toggle-row">
+                <span>Vor Prüfungen (7, 3 und 1 Tag vorher)</span>
+                <button id="pushExamToggleBtn" type="button" class="switch-btn" role="switch" aria-checked="true" aria-label="Vor Prüfungen erinnern"><span></span></button>
+              </div>
+              <div class="toggle-row">
+                <span>Nach Pausen (nach 3 und 7 Tagen)</span>
+                <button id="pushPauseToggleBtn" type="button" class="switch-btn" role="switch" aria-checked="true" aria-label="Nach Pausen erinnern"><span></span></button>
+              </div>
+              <button id="pushTestBtn" type="button" class="ui-btn ui-btn-secondary">Testnachricht senden</button>
+            </div>
+            <p class="push-explain">Höchstens eine Nachricht am Tag, nur wenn etwas ansteht und du an dem Tag noch nicht gelernt hast.</p>
+            <p id="pushHint" class="push-hint" aria-live="polite"></p>
+          </div>
         </div>
 
         <!-- TAB 2: STOFF LADEN (A3 2-SCHRITT-WORKFLOW) -->
@@ -427,7 +453,7 @@
     </div>
   </div>
 
-  <script src="js/app.js?v=11-5"></script>
-  <script src="js/pwa.js?v=11-5" defer></script>
+  <script src="js/app.js?v=11-6"></script>
+  <script src="js/pwa.js?v=11-6" defer></script>
 </body>
 </html>

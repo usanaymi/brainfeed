@@ -1,7 +1,7 @@
 /* BrainFeed Service Worker – macht die App offline nutzbar.
  * Strategie: Netz zuerst (neue Versionen kommen sofort an), bei fehlendem Netz der Cache.
  * Nach einem Update CACHE_VERSION erhöhen, damit alte Dateien aufgeräumt werden. */
-const CACHE_VERSION = 'brainfeed-v11-5';
+const CACHE_VERSION = 'brainfeed-v11-6';
 const APP_SHELL = [
   './',
   './index.html',
@@ -61,5 +61,31 @@ self.addEventListener('fetch', (event) => {
           return Response.error();
         })
       )
+  );
+});
+
+// v11: Erinnerungen – Nachricht anzeigen, Tippen öffnet BrainFeed
+self.addEventListener('push', (event) => {
+  let d = {};
+  try { d = event.data ? event.data.json() : {}; } catch (e) { d = { body: event.data ? event.data.text() : '' }; }
+  event.waitUntil(self.registration.showNotification(d.title || 'BrainFeed', {
+    body: d.body || '',
+    icon: './icons/icon-192.png',
+    badge: './icons/icon-192.png',
+    tag: d.tag || 'brainfeed',
+    data: { url: self.registration.scope }
+  }));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = (event.notification.data && event.notification.data.url) || self.registration.scope;
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+      for (const c of list) {
+        if (c.url.startsWith(self.registration.scope) && 'focus' in c) return c.focus();
+      }
+      return self.clients.openWindow(url);
+    })
   );
 });
