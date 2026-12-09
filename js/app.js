@@ -3043,7 +3043,11 @@
       readingSpeed: s && READING_SPEEDS.indexOf(s.readingSpeed) !== -1 ? s.readingSpeed : 1,
       aiCode: s && typeof s.aiCode === 'string' ? s.aiCode : '',
       aiServer: s && typeof s.aiServer === 'string' ? s.aiServer : '',
-      aiConsent: Boolean(s && s.aiConsent === true)
+      aiConsent: Boolean(s && s.aiConsent === true),
+      pushOn: Boolean(s && s.pushOn === true),
+      pushHour: s && Number.isInteger(s.pushHour) && s.pushHour >= 0 && s.pushHour <= 23 ? s.pushHour : 19,
+      pushExam: !(s && s.pushExam === false),
+      pushPause: !(s && s.pushPause === false)
     };
   }
   var settings = loadSettings();
@@ -3717,6 +3721,7 @@
       renderAfterAnswer(item, sectionEl);
     }
     saveStore(store, STORE_KEY);
+    schedulePushSync();
 
     // C2 + B7: Signale ergänzen nur – alles ist auch sichtbar
     if (item.isPretest) {
@@ -6661,6 +6666,233 @@
 
 
   // =========================================================================
+  // v11: ERINNERUNGEN (Web Push über den BrainFeed-Server)
+  // =========================================================================
+  /*
+   * Die App meldet dem Server nur Zeitpunkte: wann Karten fällig werden, wann zuletzt gelernt wurde und
+   * Prüfungstermine (mit der Zahl der Themen, die noch nicht sitzen) – keine Inhalte, keine Deck-Namen.
+   * Der Server schaut stündlich nach und schickt höchstens eine Nachricht am Tag.
+   */
+  var PUSH_HOURS = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
+  var pushToggleBtn = document.getElementById('pushToggleBtn');
+  var pushOptionsEl = document.getElementById('pushOptions');
+  var pushHourSelectEl = document.getElementById('pushHourSelect');
+  var pushExamToggleBtn = document.getElementById('pushExamToggleBtn');
+  var pushPauseToggleBtn = document.getElementById('pushPauseToggleBtn');
+  var pushTestBtn = document.getElementById('pushTestBtn');
+  var pushHintEl = document.getElementById('pushHint');
+  var pushSyncTimer = null;
+  var pushBusy = false;
+
+  function pushSupported() {
+    return Boolean(window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window);
+  }
+  function pushIsIOS() {
+    return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+  function pushIsStandalone() {
+    return window.navigator.standalone === true || Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  }
+  function pushUnsupportedText() {
+    if (pushIsIOS() && !pushIsStandalone()) {
+      return 'Auf dem iPhone gehen Erinnerungen nur, wenn BrainFeed auf dem Home-Bildschirm liegt: im Browser auf „Teilen“ → „Zum Home-Bildschirm“, dann BrainFeed von dort öffnen.';
+    }
+    return 'Dieser Browser kann leider keine Erinnerungen empfangen.';
+  }
+  function pushHourLabel(h) { return ('0' + h).slice(-2) + ':00 Uhr'; }
+  function pushServerUrl() { return aiServerUrl(); }
+
+  function pushSetHint(text, kind) {
+    pushHintEl.textContent = text || '';
+    pushHintEl.className = 'push-hint' + (kind ? ' is-' + kind : '');
+  }
+
+  function renderPush() {
+    pushToggleBtn.setAttribute('aria-checked', settings.pushOn ? 'true' : 'false');
+    pushOptionsEl.hidden = !settings.pushOn;
+    pushHourSelectEl.value = String(settings.pushHour);
+    pushExamToggleBtn.setAttribute('aria-checked', settings.pushExam ? 'true' : 'false');
+    pushPauseToggleBtn.setAttribute('aria-checked', settings.pushPause ? 'true' : 'false');
+    pushToggleBtn.disabled = pushBusy;
+  }
+
+  /** Was der Server braucht – nur Zeitpunkte und Zahlen. */
+  function pushCollectData(targetStore, decks, now) {
+    var due = [], exams = {}, lastLearned = null;
+    (decks || []).forEach(function (deck) {
+      var examAt = examAtForDeck(deck, targetStore);
+      (deck.concepts || []).forEach(function (c) {
+        var st = targetStore.conceptStates ? targetStore.conceptStates[c.id] : null;
+        if (st && st.stage >= 1 && typeof st.dueAt === 'number') due.push(st.dueAt);
+        if (examAt && examAt > now) {
+          var k = String(examAt);
+          if (!exams[k]) exams[k] = { at: examAt, open: 0 };
+          if (!st || st.stage < 3) exams[k].open += 1;
+        }
+      });
+    });
+    var list = targetStore.attempts || [];
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i] && typeof list[i].timestamp === 'number') { lastLearned = list[i].timestamp; break; }
+    }
+    due.sort(function (a, b) { return a - b; });
+    return {
+      due: due.slice(0, 600),
+      exams: Object.keys(exams).map(function (k) { return exams[k]; }).sort(function (a, b) { return a.at - b.at; }).slice(0, 30),
+      lastLearned: lastLearned
+    };
+  }
+
+  function pushTimeZone() {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Berlin'; } catch (err) { return 'Europe/Berlin'; }
+  }
+
+  function pushGetSubscription() {
+    if (!pushSupported()) return Promise.resolve(null);
+    return navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); });
+  }
+
+  function pushPost(path, payload, keepalive) {
+    return fetch(pushServerUrl() + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive: Boolean(keepalive)
+    });
+  }
+
+  /** Meldet den aktuellen Stand an den Server (nur wenn Erinnerungen an sind). */
+  function pushSync(urgent) {
+    clearTimeout(pushSyncTimer);
+    pushSyncTimer = null;
+    if (!settings.pushOn || !pushServerUrl()) return Promise.resolve(false);
+    return pushGetSubscription().then(function (sub) {
+      if (!sub) return false;
+      var data = pushCollectData(store, getFeedDecks(), Date.now());
+      return pushPost('/push/sync', {
+        subscription: sub.toJSON(), hour: settings.pushHour, tz: pushTimeZone(),
+        exam: settings.pushExam, pause: settings.pushPause,
+        due: data.due, exams: data.exams, lastLearned: data.lastLearned
+      }, urgent).then(function (r) { return r.ok; });
+    }).catch(function () { return false; });
+  }
+
+  function schedulePushSync() {
+    if (!settings.pushOn) return;
+    clearTimeout(pushSyncTimer);
+    pushSyncTimer = setTimeout(function () { pushSync(false); }, 20000);
+  }
+
+  function pushKeyBytes(b64url) {
+    var t = String(b64url).replace(/-/g, '+').replace(/_/g, '/');
+    while (t.length % 4) t += '=';
+    var bin = atob(t), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function pushSameBytes(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  function pushEnable() {
+    if (!pushSupported()) { pushSetHint(pushUnsupportedText(), 'error'); return Promise.resolve(false); }
+    if (!pushServerUrl()) { pushSetHint('Der BrainFeed-Server ist nicht eingerichtet.', 'error'); return Promise.resolve(false); }
+    pushBusy = true;
+    renderPush();
+    pushSetHint('Einen Moment …', '');
+    return Promise.resolve(Notification.requestPermission()).then(function (perm) {
+      if (perm !== 'granted') {
+        pushSetHint('Benachrichtigungen sind für BrainFeed nicht erlaubt. Erlaube sie in den Einstellungen des Handys bzw. Browsers und versuch es dann nochmal.', 'error');
+        return false;
+      }
+      return Promise.all([
+        navigator.serviceWorker.ready,
+        fetch(pushServerUrl() + '/push/key').then(function (r) { return r.json(); })
+      ]).then(function (res) {
+        var reg = res[0], key = res[1] && res[1].publicKey;
+        if (!key) throw new Error('no key');
+        var want = pushKeyBytes(key);
+        return reg.pushManager.getSubscription().then(function (sub) {
+          // Hat der Server einen anderen Schlüssel als die alte Anmeldung, neu anmelden
+          var have = sub && sub.options && sub.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+          if (sub && have && !pushSameBytes(have, want)) return sub.unsubscribe().then(function () { return null; });
+          return sub;
+        }).then(function (sub) {
+          return sub || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
+        });
+      }).then(function () {
+        settings.pushOn = true;
+        saveSettings();
+        return pushSync(false);
+      }).then(function (ok) {
+        pushSetHint(ok
+          ? 'An – BrainFeed erinnert dich um ' + pushHourLabel(settings.pushHour) + ', wenn etwas ansteht.'
+          : 'Eingeschaltet, aber der Server war gerade nicht erreichbar – das holt die App beim nächsten Lernen nach.', ok ? 'ok' : 'error');
+        return true;
+      });
+    }).catch(function () {
+      pushSetHint('Erinnerungen konnten nicht eingeschaltet werden. Bist du online?', 'error');
+      return false;
+    }).then(function (r) { pushBusy = false; renderPush(); return r; });
+  }
+
+  function pushDisable() {
+    settings.pushOn = false;
+    saveSettings();
+    renderPush();
+    pushSetHint('Aus – es kommen keine Erinnerungen mehr.', '');
+    return pushGetSubscription().then(function (sub) {
+      if (!sub) return;
+      var endpoint = sub.endpoint;
+      return pushPost('/push/unsubscribe', { endpoint: endpoint }).catch(function () {}).then(function () { return sub.unsubscribe(); });
+    }).catch(function () {});
+  }
+
+  pushHourSelectEl.innerHTML = PUSH_HOURS.map(function (hh) { return '<option value="' + hh + '">' + pushHourLabel(hh) + '</option>'; }).join('');
+  pushToggleBtn.addEventListener('click', function () {
+    if (pushBusy) return;
+    if (settings.pushOn) pushDisable(); else pushEnable();
+  });
+  pushHourSelectEl.addEventListener('change', function () {
+    settings.pushHour = Number(pushHourSelectEl.value);
+    saveSettings();
+    pushSync(false);
+    pushSetHint('Erinnerung um ' + pushHourLabel(settings.pushHour) + '.', 'ok');
+  });
+  pushExamToggleBtn.addEventListener('click', function () {
+    settings.pushExam = !settings.pushExam;
+    saveSettings(); renderPush(); pushSync(false);
+  });
+  pushPauseToggleBtn.addEventListener('click', function () {
+    settings.pushPause = !settings.pushPause;
+    saveSettings(); renderPush(); pushSync(false);
+  });
+  pushTestBtn.addEventListener('click', function () {
+    pushTestBtn.disabled = true;
+    pushGetSubscription().then(function (sub) {
+      if (!sub) throw new Error('no sub');
+      return pushSync(false).then(function () { return pushPost('/push/test', { endpoint: sub.endpoint }); });
+    }).then(function (r) {
+      if (r.status === 200) pushSetHint('Testnachricht ist unterwegs – sie sollte gleich erscheinen.', 'ok');
+      else if (r.status === 429) pushSetHint('Bitte eine halbe Minute warten, dann nochmal.', '');
+      else pushSetHint('Die Testnachricht hat nicht geklappt (Fehler ' + r.status + '). Schalte die Erinnerungen einmal aus und wieder an.', 'error');
+    }).catch(function () {
+      pushSetHint('Die Testnachricht hat nicht geklappt. Schalte die Erinnerungen einmal aus und wieder an.', 'error');
+    }).then(function () { pushTestBtn.disabled = false; });
+  });
+  // Beim Verlassen der App den Stand sofort melden (zählt für „zuletzt gelernt“ und fällige Karten)
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden' && settings.pushOn) pushSync(true);
+  });
+  renderPush();
+  if (!pushSupported()) pushSetHint(pushUnsupportedText(), '');
+  else if (settings.pushOn && window.Notification && Notification.permission === 'denied') {
+    pushSetHint('Benachrichtigungen wurden im Handy ausgeschaltet – Erinnerungen kommen erst wieder, wenn du sie dort erlaubst.', 'error');
+  }
+
+  // =========================================================================
   // v11: KI-IMPORT – Fotos/PDF → fertiges Deck über den BrainFeed-Server
   // =========================================================================
   /*
@@ -8825,6 +9057,28 @@
       return Boolean(aiCameraInputEl.getAttribute('capture')) && /application\/pdf/.test(aiPickInputEl.accept) &&
         Boolean(link) && /connect-src 'self' https:\/\/\*\.workers\.dev/.test(csp) && aiQuotaText({ used: 12, limit: 50 }) === 'Noch 38 von 50 Seiten';
     });
+    test('v11.8 Erinnerungen: an den Server gehen nur Zeiten und Zahlen (fällig, zuletzt gelernt, Prüfung)', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(4), { activate: true }).deck;
+      var now = Date.UTC(2026, 11, 10, 12, 0, 0);
+      var c = d.concepts;
+      ensureConceptState(ts, c[0].id).stage = 1; ts.conceptStates[c[0].id].dueAt = now - 1000;
+      ensureConceptState(ts, c[1].id).stage = 3; ts.conceptStates[c[1].id].dueAt = now + 5 * 86400000;
+      d.examDate = '2026-12-20';
+      recordAttemptInStore(ts, { conceptId: c[2].id, slideId: c[2].slides[0].id, type: 'swipe', result: 'correct', now: now - 3600000, sessionId: 's' });
+      var data = pushCollectData(ts, [d], now);
+      var json = JSON.stringify(data);
+      return data.due.length >= 2 && data.due[0] === now - 1000 && data.lastLearned === now - 3600000 &&
+        data.exams.length === 1 && data.exams[0].open === 3 && data.exams[0].at === parseExamDate('2026-12-20') &&
+        json.indexOf('Konzept') === -1 && json.indexOf(d.title) === -1;
+    });
+    test('v11.9 Erinnerungs-Einstellungen: Uhrzeit 6–22 Uhr, Standard 19 Uhr, Prüfung/Pause an', function () {
+      var opts = pushHourSelectEl.querySelectorAll('option');
+      var fresh = (function () { var saved = SafeStorage.getItem(SETTINGS_KEY); SafeStorage.removeItem(SETTINGS_KEY); var f = loadSettings(); if (saved !== null) SafeStorage.setItem(SETTINGS_KEY, saved); return f; })();
+      return opts.length === 17 && opts[0].textContent === '06:00 Uhr' && opts[16].value === '22' &&
+        fresh.pushOn === false && fresh.pushHour === 19 && fresh.pushExam === true && fresh.pushPause === true &&
+        typeof pushSupported() === 'boolean' && /Home-Bildschirm|Browser/.test(pushUnsupportedText());
+    });
     test('v10.6 Kaltstart: mit Aufwärmer ist Karte 1 bzw. 2 eine leichte Frage aus einem sitzenden Thema', function () {
       var ok = true;
       [1, 2].forEach(function (at) {
@@ -8984,6 +9238,7 @@
       if (window.history && history.replaceState) history.replaceState({ brainfeed: true, depth: 0 }, '');
       initializeStore();
       buildFeed('feed', false);
+      if (settings.pushOn) setTimeout(function () { pushSync(false); }, 4000);
       // Themenfarbe sofort setzen; nur die Ordnung des Nebels baut sich sichtbar auf
       bg.hue = bg.targetHue;
       if (migratedOnBoot) showToast('Alte Daten übernommen – Decks findest du über das +');
