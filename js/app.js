@@ -33,6 +33,8 @@
   var SWIPE_COMMIT_PX = 82;
   var SWIPE_SURE_PX = 165;
   var SETTINGS_KEY = 'brainfeed_settings_v1';
+  // v11: Adresse des KI-Servers (Cloudflare Worker). Leer = die App fragt einmal danach.
+  var AI_SERVER_URL = 'https://brainfeed-ki.dry-lake-4679.workers.dev';
   // v10: Aufwärmer nach so vielen falschen Antworten in Folge; Chance auf einen Aufwärmer beim Kaltstart
   var WARMUP_AFTER_WRONG = 2;
   var COLD_START_WARMUP_CHANCE = 0.6;
@@ -1015,6 +1017,8 @@
     var examAt = params.examAt !== undefined ? params.examAt : examAtForDeck(findDeckForConcept(targetStore, params.conceptId), targetStore);
     var updated = applyAttempt(curr, attempt, now, sess, { examAt: examAt });
     targetStore.conceptStates[params.conceptId] = updated;
+    attempt.fromStage = curr.stage;
+    attempt.toStage = updated.stage;
     return { attempt: attempt, state: updated, prevStage: curr.stage };
   }
 
@@ -1034,6 +1038,44 @@
     }
     out.mastery = out.total > 0 ? sum / (3 * out.total) : 0;
     return out;
+  }
+
+  // ---- v10: Tagesbilanz ------------------------------------------------------
+  /**
+   * „Heute“ gilt für den ganzen Kalendertag, auch wenn die App zwischendurch geschlossen war:
+   * gezählt wird aus den gespeicherten Antworten (Schätzfragen und Sonder-Slides wie in der Sitzung nicht).
+   * startStages: Stufe jedes heute geübten Themas zu Tagesbeginn.
+   */
+  function todayStats(targetStore, now) {
+    var dayStart = startOfLocalDay(typeof now === 'number' ? now : Date.now());
+    var out = { answered: 0, correct: 0, newLearned: 0, stageUps: 0, newlySolid: 0, startStages: {} };
+    var list = (targetStore && targetStore.attempts) || [];
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
+      if (!a || typeof a.timestamp !== 'number' || a.timestamp < dayStart) continue;
+      if (typeof a.fromStage === 'number' && !(a.conceptId in out.startStages)) out.startStages[a.conceptId] = a.fromStage;
+      if (a.special) continue;
+      if (!a.pretest) {
+        out.answered += 1;
+        if (a.result === 'correct') out.correct += 1;
+      }
+      if (typeof a.fromStage !== 'number' || typeof a.toStage !== 'number') continue;
+      if (a.fromStage === 0 && a.toStage >= 1) out.newLearned += 1;
+      if (a.toStage === 3 && a.fromStage < 3) out.newlySolid += 1;
+      else if (a.toStage > a.fromStage && a.fromStage > 0) out.stageUps += 1;
+    }
+    return out;
+  }
+
+  /** Fortschritt der Decks, wie er zu Tagesbeginn war (heute geübte Themen auf ihrer Anfangsstufe). */
+  function dayStartProgress(decks, targetStore, today) {
+    var shadow = { conceptStates: {} };
+    allConceptsOf(decks).concepts.forEach(function (c) {
+      var st = ensureConceptState(targetStore, c.id);
+      var start = today.startStages[c.id];
+      shadow.conceptStates[c.id] = { stage: typeof start === 'number' ? start : st.stage };
+    });
+    return computeDeckProgress(allConceptsOf(decks), shadow);
   }
 
   // ---- B9: Abrufquote ---------------------------------------------------------
@@ -2998,7 +3040,10 @@
       sound: s && typeof s.sound === 'boolean' ? s.sound : true,
       vibration: s && typeof s.vibration === 'boolean' ? s.vibration : true,
       reading: s && typeof s.reading === 'boolean' ? s.reading : true,
-      readingSpeed: s && READING_SPEEDS.indexOf(s.readingSpeed) !== -1 ? s.readingSpeed : 1
+      readingSpeed: s && READING_SPEEDS.indexOf(s.readingSpeed) !== -1 ? s.readingSpeed : 1,
+      aiCode: s && typeof s.aiCode === 'string' ? s.aiCode : '',
+      aiServer: s && typeof s.aiServer === 'string' ? s.aiServer : '',
+      aiConsent: Boolean(s && s.aiConsent === true)
     };
   }
   var settings = loadSettings();
@@ -3462,7 +3507,7 @@
   function celebrateItem(item, el) {
     if (!item || item.celebrated || !el) return 0;
     item.celebrated = true;
-    var tier = item.slide.type === 'feed_idle' ? (item.dayDone ? 3 : 0) : checkpointTier(item.delta);
+    var tier = item.slide.type === 'feed_idle' ? (item.dayDone ? (item.celebrate ? 3 : 1) : 0) : checkpointTier(item.delta);
     if (!tier) return 0;
     el.classList.add('is-celebrated');
     var segs = el.querySelectorAll('.cp-stack > span');
@@ -3498,6 +3543,10 @@
     return days <= 1 ? 'morgen' : 'in ' + days + ' Tagen';
   }
 
+  function todayLine(t) {
+    return t.answered + (t.answered === 1 ? ' Antwort, ' : ' Antworten, ') + t.correct + ' richtig.';
+  }
+
   function idleHtml(item) {
     var now = Date.now();
     var nextDue = feedSelector ? feedSelector.nextDueAt() : null;
@@ -3514,7 +3563,7 @@
     return '<span class="type-pill">' + (done ? 'Geschafft' : 'Pause') + '</span>' +
       '<h2 class="slide-headline' + (done ? ' checkpoint-big' : '') + '">' + headline + '</h2>' +
       reward +
-      '<p class="checkpoint-sub">' + escapeHtml(when) + ' Heute: ' + sessionStats.answered + ' Antworten, ' + sessionStats.correct + ' richtig.</p>' +
+      '<p class="checkpoint-sub">' + escapeHtml(when) + ' Heute: ' + todayLine(item.today || todayStats(store, now)) + '</p>' +
       deferredHtml +
       tightNotesHtml() +
       '<div class="gate-controls" style="margin-top:8px;">' +
@@ -3898,7 +3947,8 @@
 
     if (nextRes.done) {
       feedIdle = true;
-      var dayDone = sessionStats.answered > 0 && !dayDoneShown;
+      var today = todayStats(store, Date.now());
+      var dayDone = today.answered > 0 && !dayDoneShown;
       if (dayDone) dayDoneShown = true;
       pushFeedItem({
         slide: { id: 'feed_idle_' + feedItems.length, type: 'feed_idle' },
@@ -3906,9 +3956,12 @@
         deferredCount: nextRes.deferredCount || 0,
         resolved: true,
         dayDone: dayDone,
-        progFrom: sessionProgressStart,
+        // Partikel und Ton nur, wenn in dieser Sitzung gelernt wurde – nicht schon beim bloßen Öffnen
+        celebrate: sessionStats.answered > 0,
+        today: today,
+        progFrom: dayDone ? dayStartProgress(getFeedDecks(), store, today) : null,
         progTo: dayDone ? feedProgress() : null,
-        delta: Object.assign({}, sessionStats)
+        delta: today
       });
       return true;
     }
@@ -5962,6 +6015,7 @@
     });
     document.getElementById('panelDecks').classList.toggle('is-active', tabName === 'decks');
     document.getElementById('panelImport').classList.toggle('is-active', tabName === 'import');
+    if (tabName === 'import' && aiQuotaEl && aiReady()) aiRefreshQuota();
     document.getElementById('panelTests').classList.toggle('is-active', tabName === 'tests');
     if (tabName === 'decks') { renderDecksList(); renderDeckDetail(); renderInspector(); renderSettings(); }
     else if (tabName === 'import') { refreshImportUI(); }
@@ -6592,18 +6646,328 @@
       refreshImportUI();
       targetDeckSelectEl.value = res.deck.id;
       syncImportTargetUI();
+      var viaAi = Boolean(aiSession);
       showImportBox('info',
         pluralKonzept(res.addedConcepts.length) + ' in „' + res.deck.title + '“ übernommen' + skippedTxt + '. Noch offen: ' + val.pending.length + '.',
-        ['<li>Schreib der KI „weiter“ (Knopf unten kopiert die Nachricht) und füge die nächste Antwort hier ein – das Ziel-Deck ist schon eingestellt.</li>']
+        [viaAi
+          ? '<li>Tippe oben auf „Weitere Themen erstellen“ – das Ziel-Deck ist schon eingestellt.</li>'
+          : '<li>Schreib der KI „weiter“ (Knopf unten kopiert die Nachricht) und füge die nächste Antwort hier ein – das Ziel-Deck ist schon eingestellt.</li>']
           .concat(val.pending.map(function (c) { return '<li>' + escapeHtml('… ' + c.title) + '</li>'; })),
-        { next: true });
+        { next: !viaAi });
+      aiAfterImport(val.pending.length);
+      if (viaAi) aiContinueBtn.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
       return;
     }
+    aiAfterImport(0);
     closeModal();
     showToast(res.appended
       ? (pluralKonzept(res.addedConcepts.length) + ' angehängt' + skippedTxt)
       : ('Deck „' + res.deck.title + '“ importiert und im Feed'));
   });
+
+
+  // =========================================================================
+  // v11: KI-IMPORT – Fotos/PDF → Karten über den BrainFeed-Server
+  // =========================================================================
+  /*
+   * Die App schickt Fotos (verkleinert) oder PDFs zusammen mit dem Import-Prompt an den eigenen Server.
+   * Der prüft Einladungscode und Monatslimit und fragt die KI. Die Antwort landet im JSON-Feld darunter
+   * und läuft durch die gewohnte Prüfung („Prüfen & Importieren“) – nichts kommt ungeprüft ins Deck.
+   */
+  var AI_MAX_FILES = 30;
+  var AI_MAX_PAGES = 30;
+  var AI_MAX_PDF_BYTES = 15 * 1024 * 1024;
+  var AI_IMAGE_MAX_SIDE = 1568;
+  var AI_PHOTO_HINT = 'Die angehängten Dateien (Fotos oder PDF) sind das Skript – Fotos in der Reihenfolge der Seiten. ' +
+    'Ist keine Seitenzahl erkennbar, nenne als Skriptstelle „Foto N“ (N = Nummer des Bildes).';
+
+  var aiCodeInputEl = document.getElementById('aiCodeInput');
+  var aiServerWrapEl = document.getElementById('aiServerWrap');
+  var aiServerInputEl = document.getElementById('aiServerInput');
+  var aiCameraBtn = document.getElementById('aiCameraBtn');
+  var aiPickBtn = document.getElementById('aiPickBtn');
+  var aiCameraInputEl = document.getElementById('aiCameraInput');
+  var aiPickInputEl = document.getElementById('aiPickInput');
+  var aiFileListEl = document.getElementById('aiFileList');
+  var aiConsentInputEl = document.getElementById('aiConsentInput');
+  var aiGenerateBtn = document.getElementById('aiGenerateBtn');
+  var aiStatusEl = document.getElementById('aiStatus');
+  var aiContinueBtn = document.getElementById('aiContinueBtn');
+  var aiQuotaEl = document.getElementById('aiQuota');
+
+  var aiFiles = [];        // { name, kind: 'image'|'pdf', mediaType, data (base64), pages, thumb }
+  var aiSession = null;    // { files, history, lastText } – für „Weitere Themen erstellen“
+  var aiPendingCount = 0;
+  var aiBusy = false;
+  var aiQuota = null;      // { used, limit, month }
+
+  function aiServerUrl() { return String(AI_SERVER_URL || settings.aiServer || '').trim().replace(/\/+$/, ''); }
+  function aiReady() { return Boolean(aiServerUrl() && settings.aiCode); }
+  function aiPages(list) { return (list || aiFiles).reduce(function (n, f) { return n + (f.pages || 1); }, 0); }
+
+  /** Seiten eines PDFs grob zählen (Seitenobjekte „/Type /Page“, nicht „/Pages“). Mindestens 1. */
+  function countPdfPagesFromBinary(bin) {
+    var m = String(bin || '').match(/\/Type\s*\/Page(?![a-zA-Z])/g);
+    return m && m.length ? m.length : 1;
+  }
+
+  function aiBuildPrompt() { return AI_PHOTO_HINT + '\n\n' + IMPORT_PROMPT; }
+
+  /** Nur das Nötigste geht an den Server: Code, Prompt, Dateien (ohne Namen/Vorschaubild), ggf. Verlauf. */
+  function aiBuildPayload(files, history) {
+    return {
+      code: settings.aiCode,
+      prompt: aiBuildPrompt(),
+      files: files.map(function (f) { return { mediaType: f.mediaType, data: f.data }; }),
+      history: history || []
+    };
+  }
+
+  function aiQuotaText(q) {
+    if (!q) return '';
+    var left = Math.max(0, q.limit - q.used);
+    return 'Noch ' + left + ' von ' + q.limit + ' Seiten';
+  }
+
+  function aiErrorMessage(status, body) {
+    var b = body || {};
+    switch (b.error) {
+      case 'invalid_code': return 'Einladungscode ungültig – bitte prüfen.';
+      case 'origin_not_allowed': return 'Der Server kennt diese App-Adresse nicht (ALLOWED_ORIGINS im Worker prüfen).';
+      case 'limit_reached':
+        return 'Monatslimit erreicht: ' + (b.quota ? b.quota.used + ' von ' + b.quota.limit : 'alle') + ' Seiten verbraucht' +
+          (b.cost ? ', dieser Upload bräuchte ' + b.cost + '.' : '.');
+      case 'too_many_pages': return 'Zu viele Seiten auf einmal' + (b.max ? ' (höchstens ' + b.max + ')' : '') + ' – teile das Skript auf.';
+      case 'too_large': return 'Die Dateien sind zusammen zu groß – bitte weniger auf einmal.';
+      case 'paused': return 'Die KI-Funktion ist gerade pausiert.';
+      case 'ai_busy': return 'Die KI ist gerade ausgelastet – bitte in einer Minute nochmal. Es wurden keine Seiten berechnet.';
+      case 'refused': return 'Die KI hat diese Anfrage abgelehnt. Es wurden keine Seiten berechnet.';
+      case 'ai_config': return 'Der Server kann die KI nicht erreichen (API-Schlüssel oder Guthaben prüfen).';
+      case 'ai_rejected': return 'Die KI konnte die Datei nicht verarbeiten' + (b.message ? ': ' + b.message : '.');
+      case 'empty_answer': return 'Die KI hat nichts zurückgegeben – bitte nochmal versuchen.';
+      case 'not_configured': return 'Der Server ist noch nicht fertig eingerichtet (Schlüssel oder Speicher fehlt).';
+      case 'bad_file_type': return 'Dieses Dateiformat geht nicht – bitte Foto (JPG/PNG) oder PDF.';
+    }
+    return 'Fehler beim KI-Server (' + status + ').';
+  }
+
+  function aiSetStatus(kind, text) {
+    aiStatusEl.className = 'ai-status' + (kind ? ' is-' + kind : '');
+    aiStatusEl.textContent = text || '';
+  }
+
+  function aiSyncUI() {
+    aiServerWrapEl.style.display = AI_SERVER_URL ? 'none' : '';
+    var pages = aiPages();
+    aiGenerateBtn.disabled = aiBusy || aiFiles.length === 0;
+    aiGenerateBtn.textContent = aiBusy ? 'KI arbeitet …' : (aiFiles.length ? 'Karten erstellen (' + pages + (pages === 1 ? ' Seite)' : ' Seiten)') : 'Karten erstellen');
+    aiCameraBtn.disabled = aiBusy;
+    aiPickBtn.disabled = aiBusy;
+    aiContinueBtn.hidden = !(aiSession && aiPendingCount > 0);
+    aiContinueBtn.disabled = aiBusy;
+    aiContinueBtn.textContent = 'Weitere Themen erstellen (' + aiPendingCount + ' offen)';
+    aiQuotaEl.textContent = aiQuotaText(aiQuota);
+  }
+
+  function aiRenderFiles() {
+    aiFileListEl.innerHTML = aiFiles.map(function (f, i) {
+      var pic = f.thumb
+        ? '<img class="ai-thumb" src="' + f.thumb + '" alt="" />'
+        : '<span class="ai-thumb ai-thumb-pdf">PDF</span>';
+      return '<li class="ai-file">' + pic +
+        '<span class="ai-file-name">' + escapeHtml(f.name) + ' · ' + f.pages + (f.pages === 1 ? ' Seite' : ' Seiten') + '</span>' +
+        '<button type="button" class="ai-file-remove" data-ai-remove="' + i + '" aria-label="Entfernen">×</button></li>';
+    }).join('');
+    aiSyncUI();
+  }
+
+  function readAsDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { resolve(String(r.result || '')); };
+      r.onerror = function () { reject(new Error('Datei konnte nicht gelesen werden')); };
+      r.readAsDataURL(file);
+    });
+  }
+
+  /** Foto verkleinern (lange Seite höchstens 1568 px) und als JPEG kodieren – spart Kosten und Zeit. */
+  function aiPrepareImage(file) {
+    return readAsDataUrl(file).then(function (src) {
+      return new Promise(function (resolve, reject) {
+        var img = new Image();
+        img.onload = function () {
+          var w = img.naturalWidth || img.width, hgt = img.naturalHeight || img.height;
+          var k = Math.min(1, AI_IMAGE_MAX_SIDE / Math.max(w, hgt));
+          var c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(w * k));
+          c.height = Math.max(1, Math.round(hgt * k));
+          var ctx = c.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, c.width, c.height);
+          ctx.drawImage(img, 0, 0, c.width, c.height);
+          var t = document.createElement('canvas');
+          var tk = 96 / Math.max(c.width, c.height);
+          t.width = Math.max(1, Math.round(c.width * tk));
+          t.height = Math.max(1, Math.round(c.height * tk));
+          t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+          resolve({
+            name: file.name || 'Foto', kind: 'image', mediaType: 'image/jpeg',
+            data: c.toDataURL('image/jpeg', 0.85).split(',')[1], pages: 1,
+            thumb: t.toDataURL('image/jpeg', 0.7)
+          });
+        };
+        img.onerror = function () { reject(new Error('„' + (file.name || 'Bild') + '“ kann nicht gelesen werden – bitte als JPG oder PNG.')); };
+        img.src = src;
+      });
+    });
+  }
+
+  function aiPreparePdf(file) {
+    if (file.size > AI_MAX_PDF_BYTES) return Promise.reject(new Error('„' + file.name + '“ ist zu groß (höchstens 15 MB).'));
+    return readAsDataUrl(file).then(function (src) {
+      var b64 = src.split(',')[1] || '';
+      var pages = 1;
+      try { pages = countPdfPagesFromBinary(atob(b64)); } catch (err) {}
+      return { name: file.name || 'Dokument.pdf', kind: 'pdf', mediaType: 'application/pdf', data: b64, pages: pages, thumb: '' };
+    });
+  }
+
+  function aiAddFiles(fileList) {
+    var list = Array.prototype.slice.call(fileList || []);
+    if (!list.length) return;
+    aiSession = null;
+    aiPendingCount = 0;
+    aiSetStatus('busy', 'Bereite ' + list.length + (list.length === 1 ? ' Datei' : ' Dateien') + ' vor …');
+    var chain = Promise.resolve();
+    var problems = [];
+    list.forEach(function (file) {
+      chain = chain.then(function () {
+        if (aiFiles.length >= AI_MAX_FILES) { problems.push('Höchstens ' + AI_MAX_FILES + ' Dateien auf einmal.'); return; }
+        var isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+        var p = isPdf ? aiPreparePdf(file) : aiPrepareImage(file);
+        return p.then(function (f) {
+          if (aiPages() + f.pages > AI_MAX_PAGES) { problems.push('„' + f.name + '“ passt nicht mehr dazu (höchstens ' + AI_MAX_PAGES + ' Seiten je Durchgang).'); return; }
+          aiFiles.push(f);
+        }).catch(function (err) { problems.push(err.message); });
+      });
+    });
+    chain.then(function () {
+      aiRenderFiles();
+      if (problems.length) aiSetStatus('error', problems.join(' '));
+      else aiSetStatus('', '');
+    });
+  }
+
+  function aiPost(path, payload) {
+    return fetch(aiServerUrl() + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (body) { return { status: res.status, body: body }; });
+    });
+  }
+
+  function aiRefreshQuota() {
+    if (!aiReady()) { aiQuota = null; aiSyncUI(); return Promise.resolve(null); }
+    return aiPost('/quota', { code: settings.aiCode }).then(function (r) {
+      if (r.status === 200 && r.body && r.body.quota) aiQuota = r.body.quota;
+      else if (r.status === 401) { aiQuota = null; aiSetStatus('error', aiErrorMessage(r.status, r.body)); }
+      aiSyncUI();
+      return aiQuota;
+    }).catch(function () { aiSyncUI(); return null; });
+  }
+
+  function aiGenerate(continuation) {
+    if (aiBusy) return;
+    if (!aiServerUrl()) { aiSetStatus('error', 'Bitte zuerst die Server-Adresse eintragen.'); return; }
+    if (!settings.aiCode) { aiSetStatus('error', 'Bitte zuerst deinen Einladungscode eingeben.'); aiCodeInputEl.focus(); return; }
+    if (!settings.aiConsent) { aiSetStatus('error', 'Bitte erst den Datenschutz-Hinweis bestätigen (Häkchen).'); return; }
+    var files, history;
+    if (continuation) {
+      if (!aiSession) return;
+      files = aiSession.files;
+      history = aiSession.history.concat([{ assistant: aiSession.lastText, user: NEXT_PROMPT }]);
+    } else {
+      if (!aiFiles.length) { aiSetStatus('error', 'Erst ein Foto aufnehmen oder eine Datei wählen.'); return; }
+      files = aiFiles.slice();
+      history = [];
+    }
+    aiBusy = true;
+    aiSyncUI();
+    aiSetStatus('busy', continuation
+      ? 'Die KI erstellt die nächsten Themen … das dauert meist unter einer Minute.'
+      : 'Die KI liest ' + aiPages(files) + (aiPages(files) === 1 ? ' Seite' : ' Seiten') + ' und erstellt Karten … das dauert meist 30 Sekunden bis 2 Minuten.');
+    aiPost('/generate', aiBuildPayload(files, history)).then(function (r) {
+      aiBusy = false;
+      var b = r.body || {};
+      if (b.quota) aiQuota = b.quota;
+      if (r.status === 200 && b.ok && typeof b.text === 'string') {
+        aiSession = { files: files, history: history, lastText: b.text };
+        aiPendingCount = 0;
+        if (!continuation) { aiFiles = []; aiRenderFiles(); }
+        setImportText(b.text, '');
+        reviewedImportText = null;
+        aiSetStatus(b.truncated ? 'error' : 'ok', b.truncated
+          ? 'Die Antwort wurde abgeschnitten – versuch es mit weniger Seiten auf einmal.'
+          : 'Fertig – prüfe die Karten unten und tippe „Prüfen & Importieren“.');
+        importSlidesBtn.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+      } else {
+        aiSetStatus('error', aiErrorMessage(r.status, b));
+      }
+      aiSyncUI();
+    }).catch(function () {
+      aiBusy = false;
+      aiSetStatus('error', 'Keine Verbindung zum KI-Server. Bist du online?');
+      aiSyncUI();
+    });
+  }
+
+  /** Nach „Prüfen & Importieren“: bei offenen Themen den Weiter-Knopf zeigen, sonst die KI-Sitzung beenden. */
+  function aiAfterImport(pendingCount) {
+    if (!aiSession) return;
+    aiPendingCount = pendingCount;
+    if (!pendingCount) {
+      aiSession = null;
+      aiSetStatus('ok', 'Alles übernommen.');
+    } else {
+      aiSetStatus('ok', 'Teil übernommen – noch ' + pendingCount + (pendingCount === 1 ? ' Thema' : ' Themen') + ' offen.');
+    }
+    aiSyncUI();
+  }
+
+  aiCodeInputEl.value = settings.aiCode;
+  aiServerInputEl.value = settings.aiServer;
+  aiConsentInputEl.checked = settings.aiConsent;
+  aiCodeInputEl.addEventListener('change', function () {
+    settings.aiCode = aiCodeInputEl.value.trim().toUpperCase();
+    aiCodeInputEl.value = settings.aiCode;
+    saveSettings();
+    aiRefreshQuota();
+  });
+  aiServerInputEl.addEventListener('change', function () {
+    settings.aiServer = aiServerInputEl.value.trim().replace(/\/+$/, '');
+    aiServerInputEl.value = settings.aiServer;
+    saveSettings();
+    aiRefreshQuota();
+  });
+  aiConsentInputEl.addEventListener('change', function () {
+    settings.aiConsent = aiConsentInputEl.checked;
+    saveSettings();
+  });
+  aiCameraBtn.addEventListener('click', function () { aiCameraInputEl.value = ''; aiCameraInputEl.click(); });
+  aiPickBtn.addEventListener('click', function () { aiPickInputEl.value = ''; aiPickInputEl.click(); });
+  aiCameraInputEl.addEventListener('change', function () { aiAddFiles(aiCameraInputEl.files); });
+  aiPickInputEl.addEventListener('change', function () { aiAddFiles(aiPickInputEl.files); });
+  aiFileListEl.addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-ai-remove]');
+    if (!btn || aiBusy) return;
+    aiFiles.splice(Number(btn.dataset.aiRemove), 1);
+    aiRenderFiles();
+  });
+  aiGenerateBtn.addEventListener('click', function () { aiGenerate(false); });
+  aiContinueBtn.addEventListener('click', function () { aiGenerate(true); });
+  aiSyncUI();
 
   // A: Neue Karte aus dem Deck-Panel – Ziel ist das gewählte Deck bzw. „Eigene Karten“
   var addCardBtn = document.getElementById('addCardBtn');
@@ -8227,6 +8591,59 @@
       updateModeBadges();
       return ok && gone && currentMode === 'feed';
     });
+    test('v10.16 „Heute“ zählt den ganzen Tag – auch über Schließen und Neuöffnen hinweg', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(3), { activate: true }).deck;
+      var day = new Date(2026, 11, 3, 0, 0, 0).getTime();
+      var c0 = d.concepts[0].id, c1 = d.concepts[1].id;
+      // gestern: zählt nicht
+      recordAttemptInStore(ts, { conceptId: c1, slideId: 'x', type: 'tap_choice', result: 'correct', now: day - 3600000, sessionId: 'gestern' });
+      // morgens (Sitzung 1), abends nach Neuöffnen (Sitzung 2)
+      recordAttemptInStore(ts, { conceptId: c0, slideId: 'a', type: 'tap_choice', result: 'correct', now: day + 8 * 3600000, sessionId: 'morgens' });
+      recordAttemptInStore(ts, { conceptId: c0, slideId: 'b', type: 'swipe', result: 'wrong', now: day + 8 * 3600000 + 60000, sessionId: 'morgens' });
+      recordAttemptInStore(ts, { conceptId: c1, slideId: 'c', type: 'tap_choice', result: 'correct', now: day + 20 * 3600000, sessionId: 'abends' });
+      recordAttemptInStore(ts, { conceptId: c1, slideId: 'd', type: 'swipe', result: 'wrong', pretest: true, now: day + 20 * 3600000, sessionId: 'abends' });
+      recordAttemptInStore(ts, { conceptId: c1, slideId: 'e', type: 'swipe', result: 'correct', special: 'warmup', now: day + 20 * 3600000, sessionId: 'abends' });
+      saveStore(ts, TEST_TMP_KEY);
+      var re = loadStore(TEST_TMP_KEY);
+      SafeStorage.removeItem(TEST_TMP_KEY);
+      var t = todayStats(re, day + 21 * 3600000);
+      var start = dayStartProgress([re.decks[0]], re, t);
+      return t.answered === 3 && t.correct === 2 && t.newLearned === 1 &&
+        t.startStages[c0] === 0 && t.startStages[c1] === 1 &&
+        start.never === 2 && start.shaky === 1 && todayLine(t) === '3 Antworten, 2 richtig.';
+    });
+    // ---- v11: KI-Import ----
+    test('v11.1 PDF-Seiten zählen: „/Type /Page“ zählt, „/Pages“ nicht', function () {
+      var pdf = '%PDF-1.7 1 0 obj << /Type /Catalog /Pages 2 0 R >> 2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] >> ' +
+        '3 0 obj << /Type /Page >> 4 0 obj << /Type/Page >> 5 0 obj <</Type /Page/Parent 2 0 R>>';
+      return countPdfPagesFromBinary(pdf) === 3 && countPdfPagesFromBinary('kein pdf') === 1;
+    });
+    test('v11.2 Anfrage an den Server: nur Code, Prompt (mit Foto-Hinweis), Dateien und Verlauf', function () {
+      var saved = settings.aiCode;
+      settings.aiCode = 'TEST-CODE';
+      var p = aiBuildPayload([{ name: 'geheim.jpg', thumb: 'data:x', kind: 'image', mediaType: 'image/jpeg', data: 'QUJD', pages: 1 }],
+        [{ assistant: '{}', user: NEXT_PROMPT }]);
+      settings.aiCode = saved;
+      var f = p.files[0];
+      return p.code === 'TEST-CODE' && p.prompt.indexOf('Foto N') !== -1 && p.prompt.indexOf(IMPORT_PROMPT) !== -1 &&
+        Object.keys(f).sort().join(',') === 'data,mediaType' && f.data === 'QUJD' && p.history.length === 1 &&
+        JSON.stringify(p).indexOf('geheim') === -1;
+    });
+    test('v11.3 Verständliche Fehlermeldungen (Code, Limit, Überlastung, Ablehnung)', function () {
+      var lim = aiErrorMessage(429, { error: 'limit_reached', quota: { used: 48, limit: 50 }, cost: 5 });
+      return /Einladungscode/.test(aiErrorMessage(401, { error: 'invalid_code' })) &&
+        /48 von 50/.test(lim) && /5/.test(lim) &&
+        /keine Seiten berechnet/.test(aiErrorMessage(503, { error: 'ai_busy' })) &&
+        /abgelehnt/.test(aiErrorMessage(422, { error: 'refused' })) &&
+        /500/.test(aiErrorMessage(500, {}));
+    });
+    test('v11.4 KI-Bereich: Kamera, PDF, Datenschutz-Häkchen, Server darf angesprochen werden', function () {
+      var csp = (document.querySelector('meta[http-equiv="Content-Security-Policy"]') || {}).content || '';
+      var link = document.querySelector('.ai-consent a[href="datenschutz.html"]');
+      return Boolean(aiCameraInputEl.getAttribute('capture')) && /application\/pdf/.test(aiPickInputEl.accept) &&
+        Boolean(link) && /connect-src 'self' https:\/\/\*\.workers\.dev/.test(csp) && aiQuotaText({ used: 12, limit: 50 }) === 'Noch 38 von 50 Seiten';
+    });
     test('v10.6 Kaltstart: mit Aufwärmer ist Karte 1 bzw. 2 eine leichte Frage aus einem sitzenden Thema', function () {
       var ok = true;
       [1, 2].forEach(function (at) {
@@ -8305,7 +8722,8 @@
     test('v10.12 „Für heute geschafft“ erscheint nur nach echtem Lernen und spielt die Belohnung einmal', function () {
       var savedStats = sessionStats;
       sessionStats = Object.assign(createSessionStats(), { answered: 6, correct: 5, newlySolid: 1 });
-      var item = { slide: { id: 'x', type: 'feed_idle' }, resolved: true, dayDone: true, deferredCount: 0,
+      var item = { slide: { id: 'x', type: 'feed_idle' }, resolved: true, dayDone: true, celebrate: true, deferredCount: 0,
+        today: { answered: 6, correct: 5 },
         progFrom: { total: 4, solid: 1, never: 3 }, progTo: { total: 4, solid: 2, never: 2 }, delta: { newlySolid: 1 } };
       var el = document.createElement('div');
       el.innerHTML = idleHtml(item);
@@ -8314,11 +8732,13 @@
       calm.innerHTML = idleHtml({ slide: { id: 'y', type: 'feed_idle' }, resolved: true, dayDone: false, deferredCount: 0 });
       var savedGather = gather.strength;
       var tier = celebrateItem(item, el), again = celebrateItem(item, el);
+      // Nur geöffnet, heute aber schon gelernt: Balken ja, Partikel und Ton nein
+      var quiet = celebrateItem({ slide: { id: 'z', type: 'feed_idle' }, dayDone: true, celebrate: false }, document.createElement('div'));
       gather.strength = savedGather;
       sessionStats = savedStats;
       return text.indexOf('Für heute geschafft.') !== -1 && !el.querySelector('.cp-reward') === false &&
         calm.textContent.indexOf('Gerade nichts fällig') !== -1 && !calm.querySelector('.cp-reward') &&
-        tier === 3 && again === 0 && el.classList.contains('is-celebrated') &&
+        tier === 3 && again === 0 && quiet === 1 && text.indexOf('Heute: 6 Antworten, 5 richtig.') !== -1 && el.classList.contains('is-celebrated') &&
         el.querySelector('.seg-3').style.width === '50%';
     });
     test('v10.13 Eigene Kommentare als Sprechblase; Bearbeiten/Löschen erst nach „⋯“, Löschen fragt nach', function () {

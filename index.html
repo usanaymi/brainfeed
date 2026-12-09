@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <!-- Nur eigene Dateien laden/ausführen. 'unsafe-inline' bei Styles nur für style-Attribute im Markup. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://*.workers.dev; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <meta name="referrer" content="no-referrer" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>BrainFeed</title>
@@ -19,7 +19,7 @@
   <link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192" />
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="css/styles.css?v=10-5" />
+  <link rel="stylesheet" href="css/styles.css?v=11-4" />
 </head>
 <body>
   <div id="app">
@@ -244,6 +244,41 @@
 
         <!-- TAB 2: STOFF LADEN (A3 2-SCHRITT-WORKFLOW) -->
         <div id="panelImport" class="modal-panel scrollable">
+          <!-- v11: KI-Import – Foto oder PDF direkt in Karten verwandeln -->
+          <div id="aiSection" class="step-section ai-section">
+            <div class="step-header">
+              <span class="step-title">Aus Foto oder PDF (KI)</span>
+              <span id="aiQuota" class="ai-quota"></span>
+            </div>
+            <p class="ai-hint">Fotografiere deine Unterlagen oder wähle ein PDF – die KI erstellt daraus Karten. Du prüfst sie unten, bevor sie ins Deck kommen.</p>
+
+            <div class="field-group">
+              <label for="aiCodeInput" class="field-label">Einladungscode</label>
+              <input id="aiCodeInput" class="field-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="z. B. LENA-7K3M" />
+            </div>
+            <div id="aiServerWrap" class="field-group">
+              <label for="aiServerInput" class="field-label">Server-Adresse</label>
+              <input id="aiServerInput" class="field-input" type="url" autocomplete="off" spellcheck="false" placeholder="https://brainfeed-ki.….workers.dev" />
+            </div>
+
+            <div class="import-tools">
+              <button id="aiCameraBtn" type="button" class="ui-btn ui-btn-secondary">Foto aufnehmen</button>
+              <button id="aiPickBtn" type="button" class="ui-btn ui-btn-secondary">Fotos/PDF wählen</button>
+              <input id="aiCameraInput" type="file" accept="image/*" capture="environment" hidden />
+              <input id="aiPickInput" type="file" accept="image/*,application/pdf" multiple hidden />
+            </div>
+            <ul id="aiFileList" class="ai-file-list"></ul>
+
+            <label class="ai-consent">
+              <input id="aiConsentInput" type="checkbox" />
+              <span>Ich lade nur Lernunterlagen hoch – keine Fotos mit Namen oder anderen persönlichen Daten. Die Dateien werden zur Verarbeitung an Anthropic (USA) übertragen und von BrainFeed nicht gespeichert. <a href="datenschutz.html" target="_blank" rel="noopener">Datenschutz</a></span>
+            </label>
+
+            <button id="aiGenerateBtn" type="button" class="ui-btn ui-btn-primary">Karten erstellen</button>
+            <div id="aiStatus" class="ai-status" aria-live="polite"></div>
+            <button id="aiContinueBtn" type="button" class="ui-btn ui-btn-secondary" hidden>Weitere Themen erstellen</button>
+          </div>
+
           <div class="step-section">
             <div class="step-header">
               <span class="step-title">Deck aus PDF erstellen</span>
@@ -367,7 +402,7 @@
     </div>
   </div>
 
-  <script src="js/app.js?v=10-5"></script>
-  <script src="js/pwa.js?v=10-5" defer></script>
+  <script src="js/app.js?v=11-4"></script>
+  <script src="js/pwa.js?v=11-4" defer></script>
 </body>
 </html>

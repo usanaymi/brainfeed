@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; script-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'" />
+  <meta name="robots" content="noindex" />
+  <title>Datenschutz · BrainFeed</title>
+  <style>
+    @font-face { font-family: 'Inter'; src: url('fonts/inter.woff2') format('woff2'); font-weight: 100 900; font-display: swap; }
+    :root { color-scheme: dark; }
+    body { margin: 0; background: #070912; color: #e2e8f0; font-family: 'Inter', system-ui, sans-serif; font-size: 15px; line-height: 1.6; }
+    main { max-width: 680px; margin: 0 auto; padding: 32px 22px 64px; }
+    h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 6px; color: #fff; }
+    h2 { font-size: 1.05rem; margin: 30px 0 8px; color: #fff; }
+    p, li { color: #cbd5e1; }
+    ul { padding-left: 20px; }
+    a { color: #c4b5fd; }
+    .meta { color: #94a3b8; font-size: 13px; margin: 0 0 22px; }
+    .box { padding: 14px 16px; border-radius: 14px; background: rgba(124, 58, 237, 0.1); border: 1px solid rgba(167, 139, 250, 0.35); }
+    .warn { background: rgba(251, 113, 133, 0.1); border-color: rgba(251, 113, 133, 0.4); }
+    .back { display: inline-block; margin-top: 30px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Datenschutzerklärung</h1>
+  <p class="meta">BrainFeed · Stand: Dezember 2026</p>
+
+  <div class="box">
+    <strong>Kurz gesagt:</strong> Deine Lerndaten bleiben auf deinem Gerät. BrainFeed hat keine Konten, keine Werbung,
+    keine Cookies und keine Analyse- oder Tracking-Werkzeuge. Nur wenn du den KI-Import selbst benutzt, werden die
+    Fotos oder PDFs, die du auswählst, zur Verarbeitung übertragen – und danach nicht von BrainFeed gespeichert.
+  </div>
+
+  <h2>1. Verantwortlich</h2>
+  <!-- BITTE AUSFÜLLEN: Name und ladungsfähige Anschrift der verantwortlichen Person -->
+  <p>[Vorname Nachname]<br />[Straße und Hausnummer]<br />[PLZ Ort]<br />E-Mail: [E-Mail-Adresse]</p>
+
+  <h2>2. Daten auf deinem Gerät</h2>
+  <p>Decks, Lernstand, Antworten, Markierungen („Hä?“, „Merken“), eigene Kommentare und Einstellungen werden ausschließlich
+    im Speicher deines Browsers auf deinem Gerät abgelegt (localStorage). Sie werden nicht an uns übertragen.
+    Du löschst sie, indem du die Website-Daten von BrainFeed in deinem Browser löschst oder die App vom Gerät entfernst.</p>
+
+  <h2>3. Bereitstellung der App (GitHub Pages)</h2>
+  <p>Die App wird über GitHub Pages bereitgestellt (GitHub, Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, USA).
+    Beim Aufruf verarbeitet GitHub technisch notwendige Verbindungsdaten wie IP-Adresse, Zeitpunkt und Browser-Kennung,
+    um die Seite auszuliefern und vor Angriffen zu schützen. Rechtsgrundlage ist Art. 6 Abs. 1 lit. f DSGVO
+    (berechtigtes Interesse an einer sicheren, funktionierenden Bereitstellung). Die Übermittlung in die USA erfolgt auf
+    Grundlage des EU-US Data Privacy Framework bzw. der EU-Standardvertragsklauseln. Mehr dazu:
+    <a href="https://docs.github.com/de/site-policy/privacy-policies/github-general-privacy-statement" rel="noopener">Datenschutzerklärung von GitHub</a>.</p>
+
+  <h2>4. KI-Import (Foto oder PDF → Karten)</h2>
+  <p>Der KI-Import ist freiwillig und nur mit einem persönlichen Einladungscode nutzbar. Er wird erst ausgeführt,
+    wenn du den Hinweis in der App bestätigst und selbst auf „Karten erstellen“ tippst.</p>
+  <p><strong>Welche Daten:</strong> die Fotos oder PDF-Dateien, die du auswählst (Fotos werden vorher auf deinem Gerät verkleinert),
+    dein Einladungscode sowie technisch bedingt deine IP-Adresse. Dateinamen werden nicht übertragen.</p>
+  <p><strong>Wohin:</strong></p>
+  <ul>
+    <li><strong>Cloudflare, Inc.</strong> (101 Townsend St, San Francisco, CA 94107, USA) betreibt den kleinen Server
+      („Worker“), der deinen Einladungscode prüft und die Dateien an die KI weiterreicht.</li>
+    <li><strong>Anthropic PBC</strong> (548 Market St, PMB 90375, San Francisco, CA 94104, USA) erstellt mit dem Modell „Claude“
+      aus den Dateien die Karten und schickt das Ergebnis zurück.</li>
+  </ul>
+  <p><strong>Was gespeichert wird:</strong> BrainFeed speichert deine Dateien und die erzeugten Karten nicht auf dem Server.
+    Gespeichert wird nur, wie viele Seiten je Einladungscode und Monat verbraucht wurden (für das Monatslimit);
+    dieser Zähler wird nach spätestens 13 Monaten automatisch gelöscht. Die erzeugten Karten liegen danach nur auf deinem Gerät.</p>
+  <p><strong>Bei den Anbietern:</strong> Anthropic verarbeitet die Daten als Auftragsverarbeiter nach seinen Bedingungen für
+    die geschäftliche API-Nutzung, verwendet sie nach eigenen Angaben nicht zum Training seiner Modelle und löscht sie nach den
+    dort genannten Fristen. Cloudflare verarbeitet Verbindungsdaten zum Betrieb und Schutz des Servers.
+    <!-- BITTE PRÜFEN: aktuelle Aufbewahrungsfristen und Zertifizierungen der Anbieter -->
+    Die Übermittlung in die USA erfolgt auf Grundlage des EU-US Data Privacy Framework, soweit der Anbieter zertifiziert ist,
+    und im Übrigen der EU-Standardvertragsklauseln.</p>
+  <p><strong>Rechtsgrundlage:</strong> deine Einwilligung (Art. 6 Abs. 1 lit. a DSGVO, bei Übermittlung in Drittländer zusätzlich
+    Art. 49 Abs. 1 lit. a DSGVO). Du kannst sie jederzeit widerrufen, indem du das Häkchen in der App entfernst und den
+    KI-Import nicht mehr benutzt. Bereits übertragene Dateien bleiben davon unberührt.</p>
+
+  <div class="box warn">
+    <strong>Bitte nur Lernunterlagen hochladen.</strong> Achte darauf, dass auf den Fotos keine Namen, Noten,
+    Gesundheitsdaten oder sonstigen personenbezogenen Daten – deine eigenen oder die anderer Personen – zu sehen sind.
+  </div>
+
+  <h2>5. Deine Rechte</h2>
+  <p>Du hast das Recht auf Auskunft (Art. 15 DSGVO), Berichtigung (Art. 16), Löschung (Art. 17), Einschränkung der
+    Verarbeitung (Art. 18), Datenübertragbarkeit (Art. 20), Widerspruch (Art. 21) und Widerruf einer Einwilligung
+    (Art. 7 Abs. 3). Wende dich dafür an die oben genannte Adresse. Außerdem kannst du dich bei einer
+    Datenschutz-Aufsichtsbehörde beschweren, insbesondere in dem Bundesland, in dem du wohnst.</p>
+
+  <h2>6. Änderungen</h2>
+  <p>Wenn sich die App oder die eingesetzten Dienste ändern, passen wir diese Erklärung an. Es gilt die jeweils hier
+    veröffentlichte Fassung.</p>
+
+  <a class="back" href="./">← Zurück zu BrainFeed</a>
+</main>
+</body>
+</html>
