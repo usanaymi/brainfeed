@@ -1,7 +1,7 @@
 /* BrainFeed Service Worker – macht die App offline nutzbar.
  * Strategie: Netz zuerst (neue Versionen kommen sofort an), bei fehlendem Netz der Cache.
  * Nach einem Update CACHE_VERSION erhöhen, damit alte Dateien aufgeräumt werden. */
-const CACHE_VERSION = 'brainfeed-v11-6';
+const CACHE_VERSION = 'brainfeed-v12-2';
 const APP_SHELL = [
   './',
   './index.html',
@@ -13,6 +13,7 @@ const APP_SHELL = [
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
+  './icons/badge-96.png',
   './icons/icon-512.png',
   './icons/icon-maskable-512.png',
   './icons/apple-touch-icon.png'
@@ -71,7 +72,7 @@ self.addEventListener('push', (event) => {
   event.waitUntil(self.registration.showNotification(d.title || 'BrainFeed', {
     body: d.body || '',
     icon: './icons/icon-192.png',
-    badge: './icons/icon-192.png',
+    badge: './icons/badge-96.png',
     tag: d.tag || 'brainfeed',
     data: { url: self.registration.scope }
   }));

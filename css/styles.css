@@ -1644,3 +1644,45 @@ html, body, button, input, textarea, select { font-family: 'Inter', system-ui, -
 .push-hint:empty { display: none; }
 .push-hint.is-ok { color: #6ee7b7; }
 .push-hint.is-error { color: #fda4af; }
+
+
+/* =========================================================================
+   v12 · EINSTELLUNGEN: Tab, Zeilen-Raster, Sicherung, Papierkorb
+   ========================================================================= */
+.modal-tab-btn { position: relative; }
+.tab-dot { position: absolute; top: 6px; right: 8px; width: 7px; height: 7px; border-radius: 99px; background: #fbbf24; }
+.tab-dot[hidden] { display: none; }
+#panelSettings { gap: 14px; }
+.settings-group { gap: 0; padding: 4px 14px 14px; }
+.settings-group > .panel-section-title { padding: 12px 0 8px; }
+.settings-group .toggle-row { min-height: 52px; padding: 10px 0; gap: 16px; border-top: 1px solid rgba(255, 255, 255, 0.07); font-size: 13.5px; }
+.settings-group .speed-row { padding: 6px 0 12px; border-top: 1px solid rgba(255, 255, 255, 0.07); }
+.settings-group .speed-row > .toggle-row { border-top: none; min-height: 40px; }
+.settings-label { display: flex; flex-direction: column; gap: 3px; min-width: 0; line-height: 1.35; }
+.settings-label small { font-size: 11.5px; font-weight: 400; color: var(--text-dim); line-height: 1.4; }
+.settings-desc { margin: 0 0 10px; font-size: 12px; line-height: 1.5; color: var(--text-muted); }
+.settings-actions { display: flex; gap: 10px; flex-wrap: wrap; padding-top: 12px; }
+.settings-actions .ui-btn { flex: 1 1 140px; min-height: 44px; justify-content: center; }
+.settings-group .push-options { gap: 0; }
+.settings-group .push-hour { min-height: 40px; min-width: 130px; }
+.settings-group .push-hint { padding-top: 10px; }
+.backup-status { margin: 0; font-size: 12.5px; font-weight: 700; color: var(--text); }
+.backup-status.is-warn { color: #fcd34d; }
+.backup-preview, .backup-undo, .backup-rescue { margin-top: 12px; padding: 12px; border-radius: 12px; background: rgba(0, 0, 0, 0.25); border: 1px solid var(--border); }
+.backup-preview[hidden], .backup-undo[hidden], .backup-rescue[hidden] { display: none; }
+.backup-preview-text { margin: 0 0 8px; font-size: 13px; font-weight: 700; color: var(--text); line-height: 1.45; }
+.backup-undo { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; color: #6ee7b7; }
+.backup-undo:not([hidden]) { display: flex; }
+.backup-undo .ui-btn { flex: 0 0 auto; min-height: 40px; }
+.storage-row { margin-top: 12px; }
+.storage-btn { flex: 0 0 auto; min-height: 40px; }
+.trash-list { list-style: none; margin: 0; padding: 0; }
+.trash-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; padding: 8px 0; border-top: 1px solid rgba(255, 255, 255, 0.07); font-size: 13px; color: var(--text); }
+.trash-btn { flex: 0 0 auto; min-height: 40px; }
+.trash-empty { font-size: 12px; color: var(--text-dim); padding: 4px 0; }
+.dev-box { border-radius: 14px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.02); }
+.dev-box > summary { cursor: pointer; padding: 14px; font-size: 12.5px; font-weight: 700; color: var(--text-dim); list-style: none; }
+.dev-box > summary::-webkit-details-marker { display: none; }
+.dev-box > summary::before { content: '▸ '; }
+.dev-box[open] > summary::before { content: '▾ '; }
+.dev-box-inner { display: flex; flex-direction: column; gap: 10px; padding: 0 14px 14px; }

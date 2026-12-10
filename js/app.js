@@ -2198,10 +2198,55 @@
   }
 
   function loadStore(key) {
+    var raw = SafeStorage.getItem(key || STORE_KEY);
+    if (!raw) return null;
+    return parseStoreText(raw);
+  }
+
+  // ---- v12: Absicherung beim Laden (gespeicherte Daten und Sicherungsdateien) ----
+  var UNSAFE_KEYS = { '__proto__': true, 'constructor': true, 'prototype': true };
+
+  /** Kopiert eine Zuordnung Schlüssel → Wert; ungültige Werte (Rückgabe undefined) und gefährliche Schlüssel fallen weg. */
+  function safeMap(raw, fix) {
+    var out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    Object.keys(raw).forEach(function (k) {
+      if (UNSAFE_KEYS[k]) return;
+      var v = fix(raw[k]);
+      if (v !== undefined) out[k] = v;
+    });
+    return out;
+  }
+
+  /** Bringt die Felder einer Karte in die Form, die die Darstellung erwartet. false = Karte unbrauchbar. */
+  function coerceSlideFields(sl) {
+    ['text', 'subtext', 'prompt', 'answer', 'fix', 'task', 'solution', 'sourceRef', 'wrong_phrase', 'wrong_word'].forEach(function (k) {
+      if (sl[k] != null && typeof sl[k] !== 'string') sl[k] = String(sl[k]);
+    });
+    if (sl.id != null && typeof sl.id !== 'string') sl.id = String(sl.id);
+    ['keypoints', 'rubric'].forEach(function (k) {
+      if (sl[k] == null) return;
+      sl[k] = Array.isArray(sl[k]) ? sl[k].filter(function (x) { return x != null; }).map(String) : [];
+    });
+    if (Array.isArray(sl.comments)) {
+      sl.comments = sl.comments.filter(function (c) { return c && typeof c === 'object' && typeof c.text === 'string'; });
+    }
+    if (sl.type === 'tap_choice') {
+      if (!Array.isArray(sl.options) || sl.options.length < 2) return false;
+      sl.options = sl.options.map(function (o) { return String(o == null ? '' : o); });
+      var ci = Number(sl.correct_index);
+      if (!Number.isInteger(ci) || ci < 0 || ci >= sl.options.length) return false;
+      sl.correct_index = ci;
+    }
+    if (sl.type === 'swipe') sl.is_bullshit = sl.is_bullshit === true || sl.is_bullshit === 'true';
+    if (sl.wrong_occurrence != null && !Number.isInteger(sl.wrong_occurrence)) sl.wrong_occurrence = parseInt(sl.wrong_occurrence, 10) || 1;
+    return true;
+  }
+
+  /** v12: prüft und bereinigt gespeicherte Daten – auch aus einer Sicherungsdatei. null bei ungültigen Daten. */
+  function parseStoreText(raw) {
     try {
-      var raw = SafeStorage.getItem(key || STORE_KEY);
-      if (!raw) return null;
-      var parsed = JSON.parse(raw);
+      var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
       if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.decks)) return null;
 
       var clean = createEmptyStore();
@@ -2219,6 +2264,8 @@
             var s = c.slides[si];
             if (!s || typeof s !== 'object' || !ALLOWED_TYPES[s.type]) continue;
             var sl = Object.assign({}, s);
+            // v12: Felder in die erwartete Form bringen – kaputte Daten (z. B. aus einer fremden Sicherung) dürfen nichts abstürzen lassen
+            if (!coerceSlideFields(sl)) continue;
             if (!sl.id) sl.id = deckId + '::s::' + generateUUID();
             sl.conceptId = cid;
             if (!Array.isArray(sl.comments)) sl.comments = [];
@@ -2254,27 +2301,32 @@
 
       var rawStates = (parsed.conceptStates && typeof parsed.conceptStates === 'object') ? parsed.conceptStates : {};
       Object.keys(rawStates).forEach(function (cid) {
+        if (UNSAFE_KEYS[cid]) return;
         clean.conceptStates[cid] = normalizeConceptState(cid, rawStates[cid]);
       });
       clean.decks.forEach(function (d) {
         d.concepts.forEach(function (c) { migrateConceptMarks(clean, c); });
       });
 
-      if (parsed.slideSeenAt && typeof parsed.slideSeenAt === 'object') {
-        clean.slideSeenAt = parsed.slideSeenAt;
-      }
-      if (parsed.userComments && typeof parsed.userComments === 'object') {
-        clean.userComments = parsed.userComments;
-      }
+      clean.slideSeenAt = safeMap(parsed.slideSeenAt, function (v) { return typeof v === 'number' && isFinite(v) ? v : undefined; });
+      clean.userComments = safeMap(parsed.userComments, function (list) {
+        if (!Array.isArray(list)) return undefined;
+        var notes = list.filter(function (n) { return n && typeof n === 'object' && typeof n.text === 'string'; }).map(function (n) {
+          return Object.assign({}, n, { id: typeof n.id === 'string' && n.id ? n.id : generateUUID() });
+        });
+        return notes.length ? notes : undefined;
+      });
       if (Array.isArray(parsed.attempts)) {
-        clean.attempts = parsed.attempts;
+        clean.attempts = parsed.attempts.filter(function (a) {
+          return a && typeof a === 'object' && typeof a.conceptId === 'string' && typeof a.timestamp === 'number' && isFinite(a.timestamp);
+        });
       }
-      if (parsed.savedRetries && typeof parsed.savedRetries === 'object') {
-        clean.savedRetries = parsed.savedRetries;
-      }
-      if (parsed.choiceOrders && typeof parsed.choiceOrders === 'object') {
-        clean.choiceOrders = parsed.choiceOrders;
-      }
+      clean.savedRetries = safeMap(parsed.savedRetries, function (list) {
+        return Array.isArray(list) ? list.filter(function (r) { return r && typeof r === 'object' && typeof r.conceptId === 'string'; }) : undefined;
+      });
+      clean.choiceOrders = safeMap(parsed.choiceOrders, function (order) {
+        return Array.isArray(order) && order.every(function (x) { return Number.isInteger(x) && x >= 0; }) ? order : undefined;
+      });
       // v9: Sammlungen übernehmen; Decks mit unbekannter Sammlung stehen danach ohne Sammlung da
       if (Array.isArray(parsed.collections)) {
         parsed.collections.forEach(function (c) {
@@ -2476,6 +2528,9 @@
 
   function initializeStore() {
     var loaded = loadStore(STORE_KEY);
+    // v12: Gibt es Daten, die nicht lesbar sind, werden sie beiseitegelegt, bevor irgendetwas neu angelegt wird
+    var rawBefore = SafeStorage.getItem(STORE_KEY);
+    if (rawBefore && !(loaded && loaded.decks.length > 0)) rescueRawData(rawBefore);
     if (loaded && loaded.decks.length > 0) {
       store = loaded;
       if (importLegacyV3(store, SafeStorage, false)) {
@@ -3047,7 +3102,8 @@
       pushOn: Boolean(s && s.pushOn === true),
       pushHour: s && Number.isInteger(s.pushHour) && s.pushHour >= 0 && s.pushHour <= 23 ? s.pushHour : 19,
       pushExam: !(s && s.pushExam === false),
-      pushPause: !(s && s.pushPause === false)
+      pushPause: !(s && s.pushPause === false),
+      lastBackupAt: s && typeof s.lastBackupAt === 'number' && isFinite(s.lastBackupAt) ? s.lastBackupAt : null
     };
   }
   var settings = loadSettings();
@@ -6021,9 +6077,11 @@
     document.getElementById('panelDecks').classList.toggle('is-active', tabName === 'decks');
     document.getElementById('panelImport').classList.toggle('is-active', tabName === 'import');
     if (tabName === 'import' && aiQuotaEl && aiReady()) aiRefreshQuota();
-    document.getElementById('panelTests').classList.toggle('is-active', tabName === 'tests');
-    if (tabName === 'decks') { renderDecksList(); renderDeckDetail(); renderInspector(); renderSettings(); }
+    document.getElementById('panelSettings').classList.toggle('is-active', tabName === 'settings');
+    if (tabName === 'decks') { renderDecksList(); renderDeckDetail(); renderInspector(); }
     else if (tabName === 'import') { refreshImportUI(); }
+    else if (tabName === 'settings') { renderSettings(); renderBackup(); renderTrash(); }
+    syncSettingsDot();
   }
 
   function openModal(tabName) {
@@ -6331,6 +6389,11 @@
       }
       clearTimeout(pendingDeleteTimer);
       pendingDeleteDeckId = null;
+      // v12: erst in den Papierkorb legen, dann löschen
+      var bundle = makeTrashBundle(store, id);
+      if (bundle) {
+        trashAdd(bundle).then(function () { renderTrash(); }).catch(function () {});
+      }
       deleteDeckFromStore(store, id);
       if (store.decks.length === 0) importDeckIntoStore(store, createDemoDeckSource(), { activate: true });
       if (activeDeckCount() === 0) {
@@ -6344,7 +6407,7 @@
       saveStore(store, STORE_KEY);
       feedDirty = true;
       refreshDeckPanel();
-      showToast('Deck gelöscht');
+      showToast('Deck im Papierkorb – 30 Tage unter Einstellungen wiederherstellbar');
       return;
     }
     var colBtn = e.target.closest('[data-select-collection]');
@@ -6664,6 +6727,400 @@
       : ('Deck „' + res.deck.title + '“ importiert und im Feed'));
   });
 
+
+  // =========================================================================
+  // v12: SICHERUNG, PAPIERKORB, SPEICHER-SCHUTZ
+  // =========================================================================
+  /*
+   * Stufe 1 ohne Server: Sicherungsdatei speichern/laden, Papierkorb für gelöschte Decks (30 Tage),
+   * Bitte an den Browser, die Daten nicht aufzuräumen, und Rettung unlesbarer Daten statt Überschreiben.
+   * Papierkorb und Rückgängig-Stand liegen in IndexedDB (viel mehr Platz als localStorage).
+   */
+  var RESCUE_KEY = 'brainfeed_rescue_v1';
+  var TRASH_DAYS = 30;
+  var BACKUP_REMIND_DAYS = 14;
+  var BACKUP_SETTING_KEYS = ['sound', 'vibration', 'reading', 'readingSpeed', 'pushHour', 'pushExam', 'pushPause'];
+  var backupPending = null;   // geprüfter Inhalt einer gewählten Datei (Vorschau)
+  var settingsTabDotEl = document.getElementById('settingsTabDot');
+
+  /** Kleiner Speicher in IndexedDB; ohne IndexedDB nur für diese Sitzung im Arbeitsspeicher. */
+  var SafetyDB = (function () {
+    var mem = {};
+    var dbp = null;
+    function open() {
+      if (dbp) return dbp;
+      dbp = new Promise(function (resolve) {
+        try {
+          if (!window.indexedDB) { resolve(null); return; }
+          var req = indexedDB.open('brainfeed-safety', 1);
+          req.onupgradeneeded = function () { req.result.createObjectStore('kv'); };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { resolve(null); };
+        } catch (err) { resolve(null); }
+      });
+      return dbp;
+    }
+    function tx(mode, fn) {
+      return open().then(function (db) {
+        if (!db) return fn(null);
+        return new Promise(function (resolve, reject) {
+          var t = db.transaction('kv', mode);
+          var r = fn(t.objectStore('kv'));
+          t.oncomplete = function () { resolve(r && 'result' in r ? r.result : undefined); };
+          t.onerror = function () { reject(t.error); };
+          t.onabort = function () { reject(t.error); };
+        });
+      });
+    }
+    return {
+      get: function (k) { return tx('readonly', function (os) { if (!os) return { result: mem[k] }; return os.get(k); }); },
+      set: function (k, v) { return tx('readwrite', function (os) { if (!os) { mem[k] = v; return null; } return os.put(v, k); }); },
+      del: function (k) { return tx('readwrite', function (os) { if (!os) { delete mem[k]; return null; } return os.delete(k); }); }
+    };
+  })();
+
+  function dateStamp(ts) {
+    var d = new Date(ts);
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+  function formatDateTime(ts) {
+    var d = new Date(ts);
+    return ('0' + d.getDate()).slice(-2) + '.' + ('0' + (d.getMonth() + 1)).slice(-2) + '.' + d.getFullYear() +
+      ', ' + ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2) + ' Uhr';
+  }
+  function isTouchDevice() {
+    return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+
+  /** Unlesbare Rohdaten beiseitelegen (nie überschreiben, ohne sie zu behalten). */
+  function rescueRawData(raw) {
+    if (!raw) return;
+    try { SafeStorage.setItem(RESCUE_KEY, raw); } catch (err) {}
+  }
+
+  // ---- Sicherungsdatei ------------------------------------------------------
+  function backupPayload(targetStore, targetSettings, now) {
+    var picked = {};
+    BACKUP_SETTING_KEYS.forEach(function (k) { if (targetSettings && k in targetSettings) picked[k] = targetSettings[k]; });
+    return { app: 'BrainFeed', kind: 'backup', format: 1, createdAt: now || Date.now(), store: targetStore, settings: picked };
+  }
+
+  function backupFileName(ts) { return 'BrainFeed-Sicherung-' + dateStamp(ts) + '.json'; }
+
+  /** Liest eine Sicherungsdatei (oder gerettete Rohdaten) und prüft sie. */
+  function parseBackupText(text) {
+    var obj = null;
+    try { obj = JSON.parse(String(text || '').replace(/^﻿/, '')); } catch (err) {
+      return { ok: false, error: 'Die Datei ist keine gültige BrainFeed-Sicherung (kein lesbares JSON).' };
+    }
+    var rawStore = obj && obj.app === 'BrainFeed' && obj.store ? obj.store : (obj && Array.isArray(obj.decks) ? obj : null);
+    if (!rawStore) return { ok: false, error: 'Diese Datei ist keine BrainFeed-Sicherung. Gesucht ist eine Datei „BrainFeed-Sicherung-….json“.' };
+    var clean = parseStoreText(rawStore);
+    if (!clean || !clean.decks.length) return { ok: false, error: 'Die Sicherung enthält keine lesbaren Decks.' };
+    var concepts = clean.decks.reduce(function (n, d) { return n + (d.concepts || []).length; }, 0);
+    return {
+      ok: true, store: clean, settings: (obj && obj.settings) || {},
+      createdAt: obj && typeof obj.createdAt === 'number' ? obj.createdAt : null,
+      summary: { decks: clean.decks.length, concepts: concepts, attempts: (clean.attempts || []).length }
+    };
+  }
+
+  function backupSummaryText(p) {
+    var s = p.summary;
+    return (p.createdAt ? 'Sicherung vom ' + formatDateTime(p.createdAt) : 'Gerettete Daten') + ' · ' +
+      s.decks + (s.decks === 1 ? ' Deck' : ' Decks') + ' · ' + s.concepts + (s.concepts === 1 ? ' Thema' : ' Themen') + ' · ' +
+      s.attempts.toLocaleString('de-DE') + (s.attempts === 1 ? ' Antwort' : ' Antworten');
+  }
+
+  /** Datei übergeben: auf dem Handy über das Teilen-Menü (z. B. „In Dateien sichern“), sonst als Download. */
+  function deliverTextFile(text, name) {
+    var blob = new Blob([text], { type: 'application/json' });
+    function download() {
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(url); if (a.parentNode) a.parentNode.removeChild(a); }, 1500);
+      return Promise.resolve(true);
+    }
+    try {
+      var file = new File([blob], name, { type: 'application/json' });
+      if (isTouchDevice() && navigator.canShare && navigator.canShare({ files: [file] })) {
+        return navigator.share({ files: [file], title: name }).then(function () { return true; }).catch(function (err) {
+          if (err && err.name === 'AbortError') return false;
+          return download();
+        });
+      }
+    } catch (err) {}
+    return download();
+  }
+
+  function requestPersistence() {
+    if (!navigator.storage || typeof navigator.storage.persist !== 'function') return Promise.resolve(false);
+    return navigator.storage.persist().catch(function () { return false; }).then(function (r) { renderStorageStatus(); return r; });
+  }
+
+  function backupSave() {
+    var text = JSON.stringify(backupPayload(store, settings, Date.now()));
+    return deliverTextFile(text, backupFileName(Date.now())).then(function (done) {
+      if (done) {
+        settings.lastBackupAt = Date.now();
+        saveSettings();
+        showToast('Sicherung gespeichert');
+      }
+      requestPersistence();
+      renderBackup();
+      return done;
+    });
+  }
+
+  function backupNeedsReminder(now) {
+    var answered = (store.attempts || []).length;
+    if (!settings.lastBackupAt) return answered >= 20;
+    return answered > 0 && (now - settings.lastBackupAt) > BACKUP_REMIND_DAYS * DAY_MS;
+  }
+
+  function backupStatusText(lastAt, now) {
+    if (!lastAt) return 'Noch keine Sicherung gespeichert.';
+    var days = Math.floor((now - lastAt) / DAY_MS);
+    var when = days <= 0 ? 'heute' : (days === 1 ? 'gestern' : 'vor ' + days + ' Tagen');
+    return 'Letzte Sicherung: ' + when + (days > BACKUP_REMIND_DAYS ? ' – Zeit für eine neue.' : '.');
+  }
+
+  function syncSettingsDot() {
+    if (settingsTabDotEl) settingsTabDotEl.hidden = !backupNeedsReminder(Date.now());
+  }
+
+  function renderStorageStatus() {
+    var el = document.getElementById('storageStatus');
+    var btn = document.getElementById('storagePersistBtn');
+    if (!el) return;
+    var iosTab = pushIsIOS() && !pushIsStandalone();
+    if (!navigator.storage || typeof navigator.storage.persisted !== 'function') {
+      el.innerHTML = 'Speicher' + '<small>' + (iosTab
+        ? 'Leg BrainFeed auf den Home-Bildschirm – im Safari-Tab löscht das iPhone die Daten nach 7 Tagen ohne Besuch.'
+        : 'Regelmäßig sichern schützt vor Datenverlust.') + '</small>';
+      btn.hidden = true;
+      return;
+    }
+    navigator.storage.persisted().then(function (yes) {
+      el.innerHTML = (yes ? 'Speicher geschützt' : 'Speicher nicht geschützt') + '<small>' + (yes
+        ? 'Der Browser räumt deine Daten nicht von selbst auf.'
+        : (iosTab ? 'Leg BrainFeed auf den Home-Bildschirm – im Safari-Tab löscht das iPhone die Daten nach 7 Tagen ohne Besuch.'
+          : 'Bei Platzmangel darf der Browser die Daten aufräumen. „Schützen“ bittet ihn, das nicht zu tun.')) + '</small>';
+      btn.hidden = yes;
+    }).catch(function () {});
+  }
+
+  function renderBackup() {
+    var statusEl = document.getElementById('backupStatus');
+    if (!statusEl) return;
+    var now = Date.now();
+    statusEl.textContent = backupStatusText(settings.lastBackupAt || null, now);
+    statusEl.classList.toggle('is-warn', backupNeedsReminder(now));
+    document.getElementById('rescueRow').hidden = !SafeStorage.getItem(RESCUE_KEY);
+    renderStorageStatus();
+    syncSettingsDot();
+  }
+
+  function showBackupPreview(p) {
+    backupPending = p;
+    document.getElementById('backupPreviewText').textContent = backupSummaryText(p);
+    document.getElementById('backupPreview').hidden = false;
+    document.getElementById('backupUndoRow').hidden = true;
+  }
+
+  function hideBackupPreview() {
+    backupPending = null;
+    document.getElementById('backupPreview').hidden = true;
+  }
+
+  /** Ersetzt den Stand durch die Sicherung – der bisherige Stand wird vorher für „Rückgängig“ aufgehoben. */
+  function backupRestore() {
+    if (!backupPending) return Promise.resolve(false);
+    var p = backupPending;
+    var before = JSON.stringify(store);
+    return SafetyDB.set('undo-restore', { at: Date.now(), store: before }).catch(function () {}).then(function () {
+      store = p.store;
+      BACKUP_SETTING_KEYS.forEach(function (k) { if (k in p.settings) settings[k] = p.settings[k]; });
+      settings = Object.assign(settings, loadSettingsFrom(settings));
+      saveSettings();
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      hideBackupPreview();
+      renderSettings();
+      if (typeof renderPush === 'function') renderPush();
+      document.getElementById('backupUndoText').textContent = 'Sicherung wiederhergestellt.';
+      document.getElementById('backupUndoRow').hidden = false;
+      renderBackup();
+      renderTrash();
+      showToast('Sicherung wiederhergestellt');
+      requestPersistence();
+      return true;
+    });
+  }
+
+  function backupUndo() {
+    return SafetyDB.get('undo-restore').then(function (snap) {
+      var back = snap && parseStoreText(snap.store);
+      if (!back) { showToast('Kein vorheriger Stand mehr vorhanden'); return false; }
+      store = back;
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      document.getElementById('backupUndoRow').hidden = true;
+      renderBackup();
+      showToast('Vorheriger Stand zurückgeholt');
+      return SafetyDB.del('undo-restore').then(function () { return true; });
+    });
+  }
+
+  /** Bereinigt Einstellungswerte wie beim Laden (falsche Werte aus einer Datei fallen auf Standard zurück). */
+  function loadSettingsFrom(obj) {
+    var saved = SafeStorage.getItem(SETTINGS_KEY);
+    SafeStorage.setItem(SETTINGS_KEY, JSON.stringify(obj));
+    var clean = loadSettings();
+    if (saved !== null) SafeStorage.setItem(SETTINGS_KEY, saved);
+    return clean;
+  }
+
+  // ---- Papierkorb -------------------------------------------------------------
+  /** Alles, was zu einem Deck gehört, als Paket – damit es samt Lernstand zurückkommen kann. */
+  function makeTrashBundle(targetStore, deckId) {
+    var deck = null;
+    for (var i = 0; i < targetStore.decks.length; i++) if (targetStore.decks[i].id === deckId) deck = targetStore.decks[i];
+    if (!deck) return null;
+    var conceptIds = {}, slideIds = {};
+    (deck.concepts || []).forEach(function (c) {
+      conceptIds[c.id] = true;
+      (c.slides || []).forEach(function (sl) { slideIds[sl.id] = true; });
+    });
+    function pick(map, ids) {
+      var out = {};
+      Object.keys(map || {}).forEach(function (k) { if (ids[k]) out[k] = map[k]; });
+      return out;
+    }
+    return JSON.parse(JSON.stringify({
+      id: generateUUID(),
+      deletedAt: Date.now(),
+      title: deck.title,
+      conceptCount: (deck.concepts || []).length,
+      deck: deck,
+      conceptStates: pick(targetStore.conceptStates, conceptIds),
+      userComments: pick(targetStore.userComments, slideIds),
+      slideSeenAt: pick(targetStore.slideSeenAt, slideIds),
+      choiceOrders: pick(targetStore.choiceOrders, slideIds),
+      attempts: (targetStore.attempts || []).filter(function (a) { return a && conceptIds[a.conceptId]; }),
+      savedRetries: targetStore.savedRetries ? targetStore.savedRetries[deckId] || null : null
+    }));
+  }
+
+  /** Legt ein Paket aus dem Papierkorb zurück in den Speicher. */
+  function restoreTrashBundle(targetStore, b) {
+    if (!b || !b.deck || targetStore.decks.some(function (d) { return d.id === b.deck.id; })) return false;
+    var deck = b.deck;
+    if (deck.collectionId && !findCollection(targetStore, deck.collectionId)) deck.collectionId = null;
+    deck.inFeed = true;
+    targetStore.decks.push(deck);
+    ['conceptStates', 'userComments', 'slideSeenAt', 'choiceOrders'].forEach(function (k) {
+      if (!targetStore[k] || typeof targetStore[k] !== 'object') targetStore[k] = {};
+      Object.keys(b[k] || {}).forEach(function (id) { if (!UNSAFE_KEYS[id]) targetStore[k][id] = b[k][id]; });
+    });
+    targetStore.attempts = (targetStore.attempts || []).concat(b.attempts || []).sort(function (x, y) { return (x.timestamp || 0) - (y.timestamp || 0); });
+    if (b.savedRetries) {
+      if (!targetStore.savedRetries) targetStore.savedRetries = {};
+      targetStore.savedRetries[deck.id] = b.savedRetries;
+    }
+    return true;
+  }
+
+  function trashList() {
+    return SafetyDB.get('trash').then(function (list) {
+      var now = Date.now();
+      var all = Array.isArray(list) ? list : [];
+      var fresh = all.filter(function (b) { return b && now - b.deletedAt < TRASH_DAYS * DAY_MS; });
+      if (fresh.length !== all.length) return SafetyDB.set('trash', fresh).then(function () { return fresh; });
+      return fresh;
+    }).catch(function () { return []; });
+  }
+  var trashQueue = Promise.resolve();
+  /** Papierkorb-Änderungen laufen nacheinander – sonst überschreibt eine schnelle zweite Löschung die erste. */
+  function trashUpdate(fn) {
+    var run = trashQueue.then(function () { return trashList(); }).then(function (list) { return SafetyDB.set('trash', fn(list)); });
+    trashQueue = run.catch(function () {});
+    return run;
+  }
+  function trashAdd(bundle) {
+    return trashUpdate(function (list) { return [bundle].concat(list); });
+  }
+  function trashRemove(id) {
+    return trashUpdate(function (list) { return list.filter(function (b) { return b.id !== id; }); });
+  }
+
+  function renderTrash() {
+    var ul = document.getElementById('trashList');
+    if (!ul) return Promise.resolve();
+    return trashList().then(function (list) {
+      if (!list.length) { ul.innerHTML = '<li class="trash-empty">Leer.</li>'; return; }
+      var now = Date.now();
+      ul.innerHTML = list.map(function (b) {
+        var left = Math.max(1, TRASH_DAYS - Math.floor((now - b.deletedAt) / DAY_MS));
+        return '<li class="trash-item"><span class="settings-label">' + escapeHtml(b.title || 'Deck') +
+          '<small>' + b.conceptCount + (b.conceptCount === 1 ? ' Thema' : ' Themen') + ' · noch ' + left + (left === 1 ? ' Tag' : ' Tage') + '</small></span>' +
+          '<button type="button" class="ui-btn ui-btn-secondary trash-btn" data-trash-restore="' + escapeHtml(b.id) + '">Zurückholen</button></li>';
+      }).join('');
+    });
+  }
+
+  document.getElementById('trashList').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-trash-restore]');
+    if (!btn) return;
+    var id = btn.dataset.trashRestore;
+    btn.disabled = true;
+    trashList().then(function (list) {
+      var b = list.filter(function (x) { return x.id === id; })[0];
+      if (!b || !restoreTrashBundle(store, b)) { showToast('Konnte nicht zurückgeholt werden'); btn.disabled = false; return; }
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      return trashRemove(id).then(function () {
+        renderTrash();
+        showToast('„' + (b.title || 'Deck') + '“ ist wieder da');
+      });
+    });
+  });
+
+  document.getElementById('backupSaveBtn').addEventListener('click', function () { backupSave(); });
+  document.getElementById('backupLoadBtn').addEventListener('click', function () {
+    var inp = document.getElementById('backupFileInput');
+    inp.value = '';
+    inp.click();
+  });
+  document.getElementById('backupFileInput').addEventListener('change', function () {
+    var f = this.files && this.files[0];
+    if (!f) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var p = parseBackupText(String(reader.result || ''));
+      if (!p.ok) { hideBackupPreview(); showToast(p.error); document.getElementById('backupStatus').textContent = p.error; return; }
+      showBackupPreview(p);
+    };
+    reader.onerror = function () { showToast('Datei konnte nicht gelesen werden'); };
+    reader.readAsText(f, 'utf-8');
+  });
+  document.getElementById('backupCancelBtn').addEventListener('click', hideBackupPreview);
+  document.getElementById('backupRestoreBtn').addEventListener('click', function () { backupRestore(); });
+  document.getElementById('backupUndoBtn').addEventListener('click', function () { backupUndo(); });
+  document.getElementById('storagePersistBtn').addEventListener('click', function () { requestPersistence(); });
+  document.getElementById('rescueSaveBtn').addEventListener('click', function () {
+    var raw = SafeStorage.getItem(RESCUE_KEY);
+    if (raw) deliverTextFile(raw, 'BrainFeed-Rettung-' + dateStamp(Date.now()) + '.json');
+  });
+  document.getElementById('rescueDropBtn').addEventListener('click', function () {
+    SafeStorage.removeItem(RESCUE_KEY);
+    renderBackup();
+    showToast('Beiseitegelegte Daten verworfen');
+  });
 
   // =========================================================================
   // v11: ERINNERUNGEN (Web Push über den BrainFeed-Server)
@@ -9040,7 +9497,7 @@
         /^3 Themen/.test(statsAll) && /^2 Themen/.test(statsTwo) && aiPreviewEl.hidden && /Kaputtes Thema/.test(note);
       deleteDeckFromStore(store, deck.id);
       saveStore(store, STORE_KEY);
-      if (wasOpen && !isModalOpen) openModal('tests');
+      if (wasOpen && !isModalOpen) openModal('settings');
       return ok;
     });
     test('v11.3 Verständliche Fehlermeldungen (Code, Limit, Überlastung, Ablehnung)', function () {
@@ -9078,6 +9535,91 @@
       return opts.length === 17 && opts[0].textContent === '06:00 Uhr' && opts[16].value === '22' &&
         fresh.pushOn === false && fresh.pushHour === 19 && fresh.pushExam === true && fresh.pushPause === true &&
         typeof pushSupported() === 'boolean' && /Home-Bildschirm|Browser/.test(pushUnsupportedText());
+    });
+    // ---- v12: Sicherung & Papierkorb ----
+    test('v12.1 Sicherungsdatei: alles drin (Decks, Lernstand, Einstellungen), aber kein Einladungscode', function () {
+      var ts = createEmptyStore();
+      importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true });
+      var p = backupPayload(ts, { sound: false, readingSpeed: 1.25, aiCode: 'GEHEIM-1', pushHour: 8, pushOn: true }, Date.UTC(2026, 11, 10, 9, 0, 0));
+      var txt = JSON.stringify(p);
+      return p.app === 'BrainFeed' && p.format === 1 && p.store.decks.length === 1 && p.settings.sound === false && p.settings.pushHour === 8 &&
+        txt.indexOf('GEHEIM-1') === -1 && !('pushOn' in p.settings) && /^BrainFeed-Sicherung-\d{4}-\d{2}-\d{2}\.json$/.test(backupFileName(Date.now()));
+    });
+    test('v12.2 Sicherung laden: prüft die Datei, zeigt eine Zusammenfassung, lehnt Fremdes ab', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(3), { activate: true }).deck;
+      recordAttemptInStore(ts, { conceptId: d.concepts[0].id, slideId: d.concepts[0].slides[0].id, type: 'swipe', result: 'correct', now: 1000, sessionId: 's' });
+      var at = Date.UTC(2026, 11, 10, 13, 30, 0);
+      var ok = parseBackupText(JSON.stringify(backupPayload(ts, {}, at)));
+      var raw = parseBackupText(JSON.stringify(ts));
+      var bad = parseBackupText('{ kaputt');
+      var foreign = parseBackupText('{"hallo": 1}');
+      return ok.ok && ok.summary.decks === 1 && ok.summary.concepts === 3 && ok.summary.attempts === 1 &&
+        /^Sicherung vom \d{2}\.12\.2026, \d{2}:30 Uhr · 1 Deck · 3 Themen · 1 Antwort$/.test(backupSummaryText(ok)) &&
+        raw.ok && /^Gerettete Daten/.test(backupSummaryText(raw)) &&
+        !bad.ok && /kein lesbares JSON/.test(bad.error) && !foreign.ok && /keine BrainFeed-Sicherung/.test(foreign.error);
+    });
+    test('v12.3 Papierkorb: gelöschtes Deck kommt samt Lernstand, Markierungen und Kommentaren zurück', function () {
+      var ts = createEmptyStore();
+      var keep = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true }).deck;
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(3), { activate: true }).deck;
+      var c = d.concepts[1], sl = c.slides[0];
+      recordAttemptInStore(ts, { conceptId: c.id, slideId: sl.id, type: 'swipe', result: 'correct', now: 5000, sessionId: 's' });
+      setSlideMark(ensureConceptState(ts, c.id), 'huh', sl.id, true);
+      addUserComment(ts, sl.id, 'Merksatz', 6000);
+      var before = JSON.stringify({ st: ts.conceptStates[c.id], com: ts.userComments[sl.id], n: ts.attempts.length });
+      var b = makeTrashBundle(ts, d.id);
+      deleteDeckFromStore(ts, d.id);
+      var gone = ts.decks.length === 1 && !ts.conceptStates[c.id] && ts.attempts.length === 0;
+      var ok = restoreTrashBundle(ts, b);
+      var after = JSON.stringify({ st: ts.conceptStates[c.id], com: ts.userComments[sl.id], n: ts.attempts.length });
+      return b && b.title === d.title && b.conceptCount === 3 && gone && ok && ts.decks.length === 2 && before === after &&
+        isSlideMarked(ts.conceptStates[c.id], 'huh', sl.id) && !restoreTrashBundle(ts, b) && keep.id !== d.id;
+    });
+    test('v12.4 Einstellungen haben einen eigenen Tab (Sicherung, Papierkorb, Erinnerungen, Signale, Tests)', function () {
+      var tabs = Array.prototype.map.call(document.querySelectorAll('.modal-tab-btn'), function (b) { return b.dataset.modalTab; }).join(',');
+      var panel = document.getElementById('panelSettings');
+      return tabs === 'decks,import,settings' && panel.contains(document.getElementById('backupBox')) && panel.contains(document.getElementById('trashBox')) &&
+        panel.contains(document.getElementById('pushBox')) && panel.contains(document.getElementById('settingsBox')) &&
+        panel.contains(document.getElementById('runAllTestsBtn')) && !document.getElementById('panelTests') &&
+        !document.getElementById('panelDecks').contains(document.getElementById('pushBox'));
+    });
+    test('v12.5 Erinnerung ans Sichern: erst ab 20 Antworten, dann alle 14 Tage', function () {
+      var now = Date.UTC(2026, 11, 10, 12, 0, 0);
+      return backupStatusText(null, now) === 'Noch keine Sicherung gespeichert.' &&
+        backupStatusText(now - 3600000, now) === 'Letzte Sicherung: heute.' &&
+        backupStatusText(now - DAY_MS, now) === 'Letzte Sicherung: gestern.' &&
+        backupStatusText(now - 16 * DAY_MS, now) === 'Letzte Sicherung: vor 16 Tagen – Zeit für eine neue.';
+    });
+    test('v12.6 Unlesbare Daten werden beiseitegelegt statt überschrieben', function () {
+      var saved = SafeStorage.getItem(RESCUE_KEY);
+      rescueRawData('{"decks": [kaputt');
+      var ok = SafeStorage.getItem(RESCUE_KEY) === '{"decks": [kaputt' && parseStoreText('{"decks": [kaputt') === null;
+      if (saved !== null) SafeStorage.setItem(RESCUE_KEY, saved); else SafeStorage.removeItem(RESCUE_KEY);
+      return ok && Boolean(document.getElementById('fatalSaveBtn'));
+    });
+    test('v12.7 Kaputte Sicherung: falsche Felder werden repariert oder verworfen, nichts stürzt ab', function () {
+      var bad = {
+        decks: [{ id: 'd1', title: 'X', concepts: [{ id: 'c1', title: 'K', slides: [
+          { id: 's1', type: 'tap_choice', text: 'Frage', options: 'kein Array', correct_index: 0 },
+          { id: 's2', type: 'tap_choice', text: 'Frage', options: ['A', 2, null], correct_index: '1' },
+          { id: 's3', type: 'recall', prompt: 42, answer: 'a', keypoints: 'kein Array' },
+          { id: 's4', type: 'swipe', text: 'Satz', is_bullshit: 'true', comments: [null, { text: 'ok' }, 5] }
+        ] }] }],
+        conceptStates: JSON.parse('{"__proto__": {"stage": 3}, "c1": {"stage": 1}}'),
+        attempts: [null, 'x', { conceptId: 'c1', timestamp: 5 }, { conceptId: 7, timestamp: 1 }],
+        userComments: { s4: [null, { text: 'Notiz' }], s2: 'kein Array' },
+        slideSeenAt: { s1: 'gestern', s2: 100 },
+        choiceOrders: { s2: [0, 'x'] }
+      };
+      var st = parseStoreText(JSON.stringify(bad));
+      var slides = st.decks[0].concepts[0].slides;
+      var byId = {}; slides.forEach(function (x) { byId[x.id] = x; });
+      return slides.length === 3 && !byId.s1 && byId.s2.options.join('|') === 'A|2|' && byId.s2.correct_index === 1 &&
+        byId.s3.prompt === '42' && byId.s3.keypoints.length === 0 && byId.s4.is_bullshit === true && byId.s4.comments.length === 1 &&
+        Object.getPrototypeOf(st.conceptStates) === Object.prototype && st.conceptStates.c1.stage === 1 &&
+        st.attempts.length === 1 && st.userComments.s4.length === 1 && !st.userComments.s2 &&
+        st.slideSeenAt.s2 === 100 && !('s1' in st.slideSeenAt) && !st.choiceOrders.s2;
     });
     test('v10.6 Kaltstart: mit Aufwärmer ist Karte 1 bzw. 2 eine leichte Frage aus einem sitzenden Thema', function () {
       var ok = true;
@@ -9221,7 +9763,15 @@
   // =========================================================================
   // 15. SAFE BOOTSTRAP & RECOVERY
   // =========================================================================
+  document.getElementById('fatalSaveBtn').addEventListener('click', function () {
+    var raw = SafeStorage.getItem(STORE_KEY) || SafeStorage.getItem(RESCUE_KEY) || '';
+    if (!raw) { showToast('Keine Daten zum Sichern gefunden'); return; }
+    deliverTextFile(raw, 'BrainFeed-Rettung-' + dateStamp(Date.now()) + '.json');
+  });
+
   fatalResetBtn.addEventListener('click', function () {
+    var rawOld = SafeStorage.getItem(STORE_KEY);
+    if (rawOld) rescueRawData(rawOld);
     SafeStorage.removeItem(STORE_KEY);
     fatalBannerEl.classList.remove('is-visible');
     store = createEmptyStore();
