@@ -70,7 +70,9 @@
   </ul>
   <p><strong>Was gespeichert wird:</strong> BrainFeed speichert deine Dateien und die erzeugten Karten nicht auf dem Server.
     Damit ein unterbrochener Import (z. B. wenn du die App kurz verlässt) weiterlaufen kann, merkt sich der Server bis zu
-    2 Stunden eine zufällige Auftragsnummer – ohne Inhalte. Die Dateien selbst bleiben bis zum Abschluss des Imports nur auf
+    2 Stunden eine zufällige Auftragsnummer – ohne Inhalte. Damit ein erneuter Versuch mit denselben Dateien keine
+    zusätzlichen Seiten kostet, merkt er sich 30 Minuten lang außerdem eine Prüfsumme der Dateien (daraus lässt sich
+    der Inhalt nicht zurückgewinnen). Die Dateien selbst bleiben bis zum Abschluss des Imports nur auf
     deinem Gerät und werden danach dort gelöscht.
     Gespeichert wird nur, wie viele Seiten je Einladungscode und Monat verbraucht wurden (für das Monatslimit);
     dieser Zähler wird nach spätestens 13 Monaten automatisch gelöscht. Die erzeugten Karten liegen danach nur auf deinem Gerät.</p>
@@ -97,7 +99,8 @@
     Browsers bzw. Handys vergibt), zwei technische Schlüssel zum Verschlüsseln der Nachricht, deine gewählte Uhrzeit und
     Zeitzone, deine Auswahl (Prüfungen, Pausen), die Zeitpunkte, zu denen Karten fällig werden, der Zeitpunkt deiner
     letzten beantworteten Karte sowie Prüfungstermine mit der Zahl der Themen, die noch nicht sitzen.
-    <strong>Nicht übertragen</strong> werden Karteninhalte, Deck-Namen, Antworten oder andere Inhalte.</p>
+    <strong>Nicht übertragen</strong> werden Karteninhalte, Deck-Namen, Antworten oder andere Inhalte.
+    Zum Anmelden wird außerdem dein Einladungscode mitgeschickt; er wird nur geprüft und nicht bei der Anmeldung gespeichert.</p>
   <p><strong>Wo:</strong> Diese Angaben liegen im Speicher des Servers bei Cloudflare, Inc. (Speicherort EU). Die
     Nachricht selbst wird verschlüsselt über den Push-Dienst deines Geräts zugestellt – je nach Gerät Google (Android, Chrome),
     Apple (iPhone, Safari) oder Mozilla (Firefox); der Push-Dienst kann den Inhalt nicht lesen.</p>

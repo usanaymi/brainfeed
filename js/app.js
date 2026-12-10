@@ -8105,6 +8105,7 @@
   var pushHintEl = document.getElementById('pushHint');
   var pushSyncTimer = null;
   var pushBusy = false;
+  var pushLastStatus = 0;   // v12-7: 401 = Einladungscode fehlt oder ungültig
 
   function pushSupported() {
     return Boolean(window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window);
@@ -8192,17 +8193,24 @@
       if (!sub) return false;
       var data = pushCollectData(store, getFeedDecks(), Date.now());
       return pushPost('/push/sync', {
+        code: settings.aiCode,
         subscription: sub.toJSON(), hour: settings.pushHour, tz: pushTimeZone(),
         exam: settings.pushExam, pause: settings.pushPause,
         due: data.due, exams: data.exams, lastLearned: data.lastLearned
-      }, urgent).then(function (r) { return r.ok; });
+      }, urgent).then(function (r) {
+        pushLastStatus = r.status;
+        if (r.status === 401) pushSetHint(PUSH_CODE_HINT, 'error');
+        return r.ok;
+      });
     }).catch(function () { return false; });
   }
+  var PUSH_CODE_HINT = 'Erinnerungen brauchen einen gültigen Einladungscode. Trag ihn unter „Stoff laden“ ein (Feld „Einladungscode“) – danach geht es von selbst weiter.';
 
   function schedulePushSync() {
     if (!settings.pushOn) return;
     clearTimeout(pushSyncTimer);
-    pushSyncTimer = setTimeout(function () { pushSync(false); }, 20000);
+    // v12-6: erst nach 2 Min. Ruhe melden (beim Verlassen der App sofort) – spart Schreibvorgänge auf dem Server
+    pushSyncTimer = setTimeout(function () { pushSync(false); }, 120000);
   }
 
   function pushKeyBytes(b64url) {
@@ -8221,6 +8229,7 @@
   function pushEnable() {
     if (!pushSupported()) { pushSetHint(pushUnsupportedText(), 'error'); return Promise.resolve(false); }
     if (!pushServerUrl()) { pushSetHint('Der BrainFeed-Server ist nicht eingerichtet.', 'error'); return Promise.resolve(false); }
+    if (!settings.aiCode) { pushSetHint('Erinnerungen brauchen deinen Einladungscode. Trag ihn unter „Stoff laden“ ein (Feld „Einladungscode“) und schalte sie dann hier ein.', 'error'); return Promise.resolve(false); }
     pushBusy = true;
     renderPush();
     pushSetHint('Einen Moment …', '');
@@ -8249,6 +8258,13 @@
         saveSettings();
         return pushSync(false);
       }).then(function (ok) {
+        if (!ok && pushLastStatus === 401) {
+          // Code abgelehnt: gar nicht erst als „an“ stehen lassen
+          settings.pushOn = false;
+          saveSettings();
+          pushSetHint('Dein Einladungscode wurde nicht angenommen. Prüf ihn unter „Stoff laden“ und schalte die Erinnerungen dann nochmal ein.', 'error');
+          return false;
+        }
         pushSetHint(ok
           ? 'An – BrainFeed erinnert dich um ' + pushHourLabel(settings.pushHour) + ', wenn etwas ansteht.'
           : 'Eingeschaltet, aber der Server war gerade nicht erreichbar – das holt die App beim nächsten Lernen nach.', ok ? 'ok' : 'error');
@@ -9066,6 +9082,8 @@
     aiCodeInputEl.value = settings.aiCode;
     saveSettings();
     aiRefreshQuota();
+    // v12-7: neuer Code → Erinnerungen gleich wieder anmelden
+    if (settings.pushOn) pushSync(false).then(function (ok) { if (ok) pushSetHint('An – BrainFeed erinnert dich um ' + pushHourLabel(settings.pushHour) + ', wenn etwas ansteht.', 'ok'); });
   });
   aiServerInputEl.addEventListener('change', function () {
     settings.aiServer = aiServerInputEl.value.trim().replace(/\/+$/, '');
