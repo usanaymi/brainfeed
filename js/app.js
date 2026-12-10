@@ -2194,7 +2194,10 @@
   }
 
   function saveStore(targetStore, key) {
-    return SafeStorage.setItem(key || STORE_KEY, JSON.stringify(targetStore));
+    var ok = SafeStorage.setItem(key || STORE_KEY, JSON.stringify(targetStore));
+    // v12-5: Änderungen am echten Stand für den Geräte-Sync vormerken
+    if ((!key || key === STORE_KEY) && targetStore === store) syncNoteChange();
+    return ok;
   }
 
   function loadStore(key) {
@@ -2613,7 +2616,23 @@
   }
 
   // Ruhige Themenfarben (bewusst ohne Alarmrot)
-  var TOPIC_HUES = [228, 262, 192, 165, 36, 296, 140, 208];
+  /*
+   * v12: Themenfarben. Gelb und Orange dazu; Rot, Grün und Lila nur als sanfte, entsättigte Abwandlung –
+   * die kräftigen Statusfarben (Puls grün/rot/lila) stechen so weiterhin hervor.
+   * h = Farbton, s = Sättigungsfaktor, l = Helligkeitszuschlag.
+   */
+  var TOPIC_PALETTE = [
+    { name: 'Indigo', h: 228, s: 1, l: 0 },
+    { name: 'Gelb', h: 48, s: 0.9, l: 0.06 },
+    { name: 'Cyan', h: 192, s: 1, l: 0 },
+    { name: 'Orange', h: 26, s: 0.95, l: 0.04 },
+    { name: 'Sanftes Lila', h: 268, s: 0.45, l: 0.02 },
+    { name: 'Blau', h: 208, s: 1, l: 0 },
+    { name: 'Sanftes Grün', h: 150, s: 0.42, l: 0.02 },
+    { name: 'Magenta', h: 310, s: 0.8, l: 0 },
+    { name: 'Sanftes Rot', h: 352, s: 0.45, l: 0.02 }
+  ];
+  var TOPIC_HUES = TOPIC_PALETTE.map(function (p) { return p.h; });
   var ORB_COUNT = 24;
   // Kleine, hellere Funken: driften immer frei (auch im geordneten Gitter) und flackern sanft
   var SPARK_COUNT = 12;
@@ -2630,7 +2649,7 @@
   var FLOW_KICK = 3.4;
   var FLOW_MAX = 7;
   var flow = { vel: 0, target: 0, sway: 0, lastT: 0 };
-  var bg = { mastery: 0, hue: TOPIC_HUES[0], targetMastery: 0, targetHue: TOPIC_HUES[0] };
+  var bg = { mastery: 0, hue: TOPIC_HUES[0], targetMastery: 0, targetHue: TOPIC_HUES[0], sat: 1, targetSat: 1, light: 0, targetLight: 0 };
 
   function hashString(str) {
     var h = 2166136261;
@@ -2642,10 +2661,11 @@
   }
 
   /** Farbe zeigt das Thema: Decks einer Sammlung teilen sich ihre Farbe. */
-  function deckHue(deck) {
-    if (!deck) return TOPIC_HUES[0];
-    return TOPIC_HUES[hashString(String(deck.collectionId || deck.id)) % TOPIC_HUES.length];
+  function deckPalette(deck) {
+    if (!deck) return TOPIC_PALETTE[0];
+    return TOPIC_PALETTE[hashString(String(deck.collectionId || deck.id)) % TOPIC_PALETTE.length];
   }
+  function deckHue(deck) { return deckPalette(deck).h; }
 
   /** Ordnungsgrad 0 (Nebel) … 1 (Gitter) aus der Beherrschung eines Decks. */
   function masteryToOrder(m) {
@@ -2661,8 +2681,11 @@
   function setBackgroundForDeck(deck) {
     if (!deck) return;
     var p = backgroundParamsFor(deck, store);
+    var pal = deckPalette(deck);
     bg.targetMastery = p.mastery;
     bg.targetHue = p.hue;
+    bg.targetSat = pal.s;
+    bg.targetLight = pal.l;
     bgDirty = true;
   }
 
@@ -2710,9 +2733,23 @@
       var offset = (cy % 2) ? 0.5 : 0;
       orbs[i].col = cx;
       orbs[i].row = cy;
-      orbs[i].hx = ((cx + 0.25 + offset * 0.5) / cols) * canvasW + canvasW * 0.12 / cols;
-      orbs[i].hy = ((cy + 0.5) / rows) * canvasH;
+      // v12: Zielplatz merken; die Lichtpunkte gleiten dorthin (kein Springen bei Tastatur/Adressleiste)
+      orbs[i].thx = ((cx + 0.25 + offset * 0.5) / cols) * canvasW + canvasW * 0.12 / cols;
+      orbs[i].thy = ((cy + 0.5) / rows) * canvasH;
+      if (orbs[i].hx === undefined) { orbs[i].hx = orbs[i].thx; orbs[i].hy = orbs[i].thy; }
     }
+  }
+
+  /**
+   * v12: Sichtbarkeit am Rand. Ein Lichtpunkt, der den Bildschirm verlässt, wird ausgeblendet, bevor er auf die
+   * Gegenseite springt, und dort wieder eingeblendet. Vorher passierte der Sprung bei gut sitzenden Decks
+   * mitten im Bild (gezeichnete Position = Mischung aus Wander- und Gitterplatz) – Punkte verschwanden ruckartig.
+   */
+  function orbEdgeFade(o, w, hgt) {
+    var m = Math.max(1, o.rFog);
+    var out = Math.max(0, -o.wx, o.wx - w, -o.wy, o.wy - hgt) / m;
+    var f = 1 - Math.min(1, out);
+    return f * f * (3 - 2 * f);
   }
 
   /**
@@ -2841,10 +2878,14 @@
     if (reducedMotion) {
       bg.mastery = bg.targetMastery;
       bg.hue = bg.targetHue;
+      bg.sat = bg.targetSat;
+      bg.light = bg.targetLight;
       flow.vel = 0; flow.target = 0; flow.sway = 0;
     } else {
       bg.mastery += dm * 0.035;
       bg.hue = hueStep(bg.hue, bg.targetHue, 0.05);
+      bg.sat += (bg.targetSat - bg.sat) * 0.05;
+      bg.light += (bg.targetLight - bg.light) * 0.05;
       stepFlow(f);
     }
     var pulseLive = pulseState.strength > 0 && (nowT - pulseState.start) < PULSE_MS + PULSE_SPREAD_MS;
@@ -2888,6 +2929,11 @@
         if (o.wy < -o.rFog) o.wy = canvasH + o.rFog;
         if (o.wy > canvasH + o.rFog) o.wy = -o.rFog;
       }
+      if (o.thx !== undefined) {
+        o.hx += (o.thx - o.hx) * (reducedMotion ? 1 : 0.04 * f);
+        o.hy += (o.thy - o.hy) * (reducedMotion ? 1 : 0.04 * f);
+      }
+      var edge = orbEdgeFade(o, canvasW, canvasH);
       var breathe = reducedMotion ? 0 : Math.sin(o.phase) * 2.5 * ord;
       // Helligkeit atmet langsam (heller/dunkler), bei reduzierter Bewegung ruhig
       var glow = reducedMotion ? 1 : 1 + o.twAmp * Math.sin(o.tw);
@@ -2903,13 +2949,14 @@
       var p = pulseAt(nowT, x, y);
       var rad = (o.rFog + (o.rOrd - o.rFog) * ord) * (1 + p * (reducedMotion ? 0 : 0.18)) * (reducedMotion ? 1 : 1 + 0.06 * Math.sin(o.tw * 0.7));
       var rgb = o.spark
-        ? hslToRgb(bg.hue + o.shade * 24, 0.7, 0.6)
-        : hslToRgb(bg.hue + o.shade * 16, 0.55 + 0.2 * order, 0.3 + 0.16 * order);
+        ? hslToRgb(bg.hue + o.shade * 24, 0.7 * bg.sat, 0.6 + bg.light)
+        : hslToRgb(bg.hue + o.shade * 16, (0.55 + 0.2 * order) * bg.sat, 0.3 + 0.16 * order + bg.light);
       var mix = p * 0.85;
       var r = Math.round(rgb[0] * (1 - mix) + pulseState.color[0] * mix);
       var g = Math.round(rgb[1] * (1 - mix) + pulseState.color[1] * mix);
       var b = Math.round(rgb[2] * (1 - mix) + pulseState.color[2] * mix);
-      var a = Math.min(0.9, (o.alphaFog * (1 - ord) + 0.34 * ord) * glow + p * (0.16 + 0.24 * ord) + gEnv * 0.14);
+      var a = Math.min(0.9, (o.alphaFog * (1 - ord) + 0.34 * ord) * glow + p * (0.16 + 0.24 * ord) + gEnv * 0.14) * edge;
+      if (a < 0.003) { continue; }
       var col = r + ',' + g + ',' + b;
       var rg = bokehCtx.createRadialGradient(x, y, 0, x, y, rad);
       rg.addColorStop(0, 'rgba(' + col + ',' + a.toFixed(3) + ')');
@@ -2919,13 +2966,13 @@
       bokehCtx.beginPath();
       bokehCtx.arc(x, y, rad, 0, Math.PI * 2);
       bokehCtx.fill();
-      if (!o.spark) pts.push({ x: x, y: y, col: o.col, row: o.row });
+      if (!o.spark) pts.push({ x: x, y: y, col: o.col, row: o.row, edge: edge });
     }
     bokehCtx.globalCompositeOperation = 'source-over';
 
     // Struktur: je höher die Beherrschung, desto deutlicher die Verbindungen im Gitter
-    if (order > 0.15) {
-      var lineRgb = hslToRgb(bg.hue, 0.6, 0.62);
+    if (order > 0.15 && settings.bgLines !== false) {
+      var lineRgb = hslToRgb(bg.hue, 0.6 * bg.sat, 0.62);
       bokehCtx.strokeStyle = 'rgba(' + lineRgb.join(',') + ',' + ((order - 0.15) * 0.22).toFixed(3) + ')';
       bokehCtx.lineWidth = 1;
       bokehCtx.beginPath();
@@ -2933,7 +2980,7 @@
         for (var q = pi + 1; q < pts.length; q++) {
           var adj = (pts[q].row === pts[pi].row && pts[q].col === pts[pi].col + 1) ||
                     (pts[q].col === pts[pi].col && pts[q].row === pts[pi].row + 1);
-          if (!adj) continue;
+          if (!adj || pts[pi].edge < 0.5 || pts[q].edge < 0.5) continue;
           bokehCtx.moveTo(pts[pi].x, pts[pi].y);
           bokehCtx.lineTo(pts[q].x, pts[q].y);
         }
@@ -3099,6 +3146,8 @@
       aiCode: s && typeof s.aiCode === 'string' ? s.aiCode : '',
       aiServer: s && typeof s.aiServer === 'string' ? s.aiServer : '',
       aiConsent: Boolean(s && s.aiConsent === true),
+      aiDetail: s && s.aiDetail === 'detailed' ? 'detailed' : 'compact',
+      bgLines: !(s && s.bgLines === false),
       pushOn: Boolean(s && s.pushOn === true),
       pushHour: s && Number.isInteger(s.pushHour) && s.pushHour >= 0 && s.pushHour <= 23 ? s.pushHour : 19,
       pushExam: !(s && s.pushExam === false),
@@ -4251,6 +4300,7 @@
     var maxIdx = Math.max(0, feedItems.length - 1);
     var prevIndex = currentIndex;
     currentIndex = Math.max(0, Math.min(maxIdx, targetIdx));
+    if (currentIndex !== prevIndex && currentMode === 'feed') countScroll(Math.abs(currentIndex - prevIndex) * getSlideHeight());
     if (animate && currentIndex !== prevIndex) nudgeParticles(currentIndex > prevIndex ? 1 : -1);
     readCurrentSlide();
     var y = -currentIndex * getSlideHeight();
@@ -6021,7 +6071,7 @@
 
   function desiredNavDepth() {
     return (currentMode !== 'feed' ? 1 : 0) + (isModalOpen ? 1 : 0) + (isCommentsOpen ? 1 : 0) +
-      (isActionsOpen ? 1 : 0) + (isEditorOpen ? 1 : 0) + (composerKey ? 1 : 0);
+      (isActionsOpen ? 1 : 0) + (isEditorOpen ? 1 : 0) + (composerKey ? 1 : 0) + (isPrivacyOpen ? 1 : 0);
   }
 
   /** Mehrere Änderungen im selben Moment (z. B. Menü zu, Editor auf) werden zu einem Abgleich zusammengefasst. */
@@ -6047,6 +6097,7 @@
 
   /** Schließt die oberste offene Ebene (Reihenfolge: Schreibfeld → Editor → Aktionsmenü → Kommentare → Menü → Tab). */
   function closeTopLayer() {
+    if (isPrivacyOpen) { closePrivacy(); return true; }
     if (composerKey) { closeComposer(); return true; }
     if (isEditorOpen) { closeEditor(); return true; }
     if (isActionsOpen) { closeSlideActions(); return true; }
@@ -6078,9 +6129,11 @@
     document.getElementById('panelImport').classList.toggle('is-active', tabName === 'import');
     if (tabName === 'import' && aiQuotaEl && aiReady()) aiRefreshQuota();
     document.getElementById('panelSettings').classList.toggle('is-active', tabName === 'settings');
+    document.getElementById('panelStats').classList.toggle('is-active', tabName === 'stats');
+    if (tabName === 'stats') renderStats();
     if (tabName === 'decks') { renderDecksList(); renderDeckDetail(); renderInspector(); }
     else if (tabName === 'import') { refreshImportUI(); }
-    else if (tabName === 'settings') { renderSettings(); renderBackup(); renderTrash(); }
+    else if (tabName === 'settings') { renderSettings(); renderBackup(); renderSync(); renderTrash(); renderDisplaySettings(); }
     syncSettingsDot();
   }
 
@@ -6294,7 +6347,8 @@
       (inherits ? '<p class="plan-note">Es gilt die Prüfung der Sammlung „' + escapeHtml(col.title) + '“ am ' + escapeHtml(formatExamDate(col.examDate)) + '. Ein eigenes Datum hat Vorrang.</p>' : '') +
       planNoteHtml(plan, 'Mit Datum verteilt BrainFeed neue Konzepte über die Tage bis zur Prüfung und legt keine Wiederholung dahinter.') +
       '<span class="field-label" style="margin-top:6px;">Abrufquote</span>' +
-      recallRateHtml(deck);
+      recallRateHtml(deck) +
+      shareSectionHtml(deck);
   }
 
   function refreshDeckPanel() {
@@ -6729,6 +6783,193 @@
 
 
   // =========================================================================
+  // v12: DATENSCHUTZ IN DER APP, DARSTELLUNG, STATISTIK
+  // =========================================================================
+  // ---- E1: Datenschutzerklärung als Ebene (die Zurück-Taste schließt nur sie) ----
+  var isPrivacyOpen = false;
+  var privacyOverlayEl = document.getElementById('privacyOverlay');
+  var privacyBodyEl = document.getElementById('privacyBody');
+  var privacyLoaded = false;
+
+  /** Lädt den Inhalt aus datenschutz.html (eigene Datei, offline im App-Speicher) – eine Quelle für Seite und App. */
+  function loadPrivacyText() {
+    if (privacyLoaded) return Promise.resolve();
+    return fetch('datenschutz.html', { cache: 'no-cache' }).then(function (r) { return r.text(); }).then(function (html) {
+      var doc = new DOMParser().parseFromString(html, 'text/html');
+      var main = doc.querySelector('main');
+      if (!main) throw new Error('kein Inhalt');
+      Array.prototype.forEach.call(main.querySelectorAll('script, a.back'), function (n) { n.parentNode.removeChild(n); });
+      Array.prototype.forEach.call(main.querySelectorAll('a[href^="http"]'), function (a) { a.target = '_blank'; a.rel = 'noopener'; });
+      privacyBodyEl.innerHTML = '';
+      Array.prototype.forEach.call(main.childNodes, function (n) { privacyBodyEl.appendChild(document.importNode(n, true)); });
+      privacyLoaded = true;
+    }).catch(function () {
+      privacyBodyEl.innerHTML = '<p class="settings-desc">Die Datenschutzerklärung konnte gerade nicht geladen werden. Bitte später nochmal versuchen.</p>';
+    });
+  }
+
+  function openPrivacy() {
+    isPrivacyOpen = true;
+    scheduleHistorySync();
+    privacyOverlayEl.classList.remove('is-hidden');
+    privacyBodyEl.scrollTop = 0;
+    if (!privacyLoaded) privacyBodyEl.innerHTML = '<p class="settings-desc">Lädt …</p>';
+    return loadPrivacyText();
+  }
+
+  function closePrivacy() {
+    isPrivacyOpen = false;
+    scheduleHistorySync();
+    privacyOverlayEl.classList.add('is-hidden');
+  }
+
+  document.getElementById('closePrivacyBtn').addEventListener('click', closePrivacy);
+  // Alle Links auf die Datenschutzerklärung öffnen die Ebene statt eine eigene Seite
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a[href$="datenschutz.html"]');
+    if (!a || privacyOverlayEl.contains(a)) return;
+    e.preventDefault();
+    openPrivacy();
+  });
+
+  // ---- F1: Verbindungslinien ein/aus ----
+  var bgLinesToggleBtn = document.getElementById('bgLinesToggleBtn');
+  function renderDisplaySettings() {
+    bgLinesToggleBtn.setAttribute('aria-checked', settings.bgLines !== false ? 'true' : 'false');
+  }
+  bgLinesToggleBtn.addEventListener('click', function () {
+    settings.bgLines = settings.bgLines === false;
+    saveSettings();
+    renderDisplaySettings();
+    bgDirty = true;
+  });
+
+  // ---- F3: Statistik ----
+  var SCROLL_STATS_KEY = 'brainfeed_scroll_v1';
+  var MM_PER_CSS_PX = 0.17;   // typisches Handy: ≈ 812 CSS-Pixel auf ≈ 14 cm Bildschirmhöhe
+  var scrollStats = (function () {
+    var s0 = null;
+    try { s0 = JSON.parse(SafeStorage.getItem(SCROLL_STATS_KEY)); } catch (err) { s0 = null; }
+    return {
+      slides: s0 && Number(s0.slides) > 0 ? Number(s0.slides) : 0,
+      px: s0 && Number(s0.px) > 0 ? Number(s0.px) : 0,
+      since: s0 && typeof s0.since === 'number' ? s0.since : Date.now()
+    };
+  })();
+  var scrollDirty = 0;
+
+  function saveScrollStats() {
+    scrollDirty = 0;
+    SafeStorage.setItem(SCROLL_STATS_KEY, JSON.stringify(scrollStats));
+  }
+  function countScroll(px) {
+    scrollStats.slides += 1;
+    scrollStats.px += Math.max(0, px || 0);
+    scrollDirty += 1;
+    if (scrollDirty >= 5) saveScrollStats();
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden' && scrollDirty) saveScrollStats();
+  });
+
+  function formatDistance(px) {
+    var m = px * MM_PER_CSS_PX / 1000;
+    if (m >= 1000) return (m / 1000).toLocaleString('de-DE', { maximumFractionDigits: 2 }) + ' km';
+    if (m >= 10) return Math.round(m).toLocaleString('de-DE') + ' m';
+    return m.toLocaleString('de-DE', { maximumFractionDigits: 1 }) + ' m';
+  }
+
+  function formatDuration(ms) {
+    var min = Math.round(ms / 60000);
+    if (min < 1) return 'unter 1 Min.';
+    if (min < 60) return min + ' Min.';
+    var hgt = Math.floor(min / 60), rest = min % 60;
+    return hgt + ' Std.' + (rest ? ' ' + rest + ' Min.' : '');
+  }
+
+  function dayKey(ts) {
+    var d = new Date(ts);
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+
+  /**
+   * Kennzahlen aus den gespeicherten Antworten. Lernzeit ist geschätzt: Abstände zwischen zwei Antworten zählen bis
+   * 3 Minuten voll, längere Pausen zählen als 20 Sekunden für die neue Karte.
+   */
+  function computeStats(targetStore, now) {
+    var att = (targetStore.attempts || []).filter(function (a) { return a && typeof a.timestamp === 'number'; })
+      .slice().sort(function (x, y) { return x.timestamp - y.timestamp; });
+    var real = att.filter(function (a) { return !a.special && !a.pretest; });
+    var correct = real.filter(function (a) { return a.result === 'correct'; }).length;
+    var timeMs = 0;
+    for (var i = 0; i < att.length; i++) {
+      var gap = i ? att[i].timestamp - att[i - 1].timestamp : Infinity;
+      timeMs += gap <= 3 * 60000 ? gap : 20000;
+    }
+    var days = {};
+    att.forEach(function (a) { days[dayKey(a.timestamp)] = true; });
+    var dayList = Object.keys(days).sort();
+    var longest = 0, run = 0, prev = null;
+    dayList.forEach(function (k) {
+      var t = Date.parse(k + 'T12:00:00');
+      run = prev !== null && Math.round((t - prev) / DAY_MS) === 1 ? run + 1 : 1;
+      longest = Math.max(longest, run);
+      prev = t;
+    });
+    var current = 0;
+    var cursor = new Date(now);
+    if (!days[dayKey(cursor.getTime())]) cursor.setDate(cursor.getDate() - 1);
+    while (days[dayKey(cursor.getTime())]) { current += 1; cursor.setDate(cursor.getDate() - 1); }
+    var weekAgo = now - 7 * DAY_MS;
+    var week = att.filter(function (a) { return a.timestamp >= weekAgo; }).length;
+    var prog = { solid: 0, total: 0 };
+    (targetStore.decks || []).forEach(function (d) {
+      var p = computeDeckProgress(d, targetStore);
+      prog.solid += p.solid;
+      prog.total += p.total;
+    });
+    var huh = 0, saved = 0;
+    Object.keys(targetStore.conceptStates || {}).forEach(function (k) {
+      var st = targetStore.conceptStates[k];
+      huh += markedSlideIds(st, 'huh').length;
+      saved += markedSlideIds(st, 'saved').length;
+    });
+    var notes = 0;
+    Object.keys(targetStore.userComments || {}).forEach(function (k) {
+      if (Array.isArray(targetStore.userComments[k])) notes += targetStore.userComments[k].length;
+    });
+    return {
+      answers: att.length, correct: correct, rate: real.length ? correct / real.length : null,
+      timeMs: timeMs, days: dayList.length, streak: current, longestStreak: longest, week: week,
+      solid: prog.solid, topics: prog.total, huh: huh, saved: saved, notes: notes
+    };
+  }
+
+  function statTile(label, value, caption) {
+    return '<div class="stat-tile"><span class="stat-label">' + escapeHtml(label) + '</span>' +
+      '<span class="stat-value">' + escapeHtml(value) + '</span>' +
+      (caption ? '<span class="stat-caption">' + escapeHtml(caption) + '</span>' : '') + '</div>';
+  }
+
+  function renderStats() {
+    var now = Date.now();
+    var st = computeStats(store, now);
+    var tiles = [
+      statTile('Lernzeit', formatDuration(st.timeMs), 'geschätzt aus deinen Antworten'),
+      statTile('Karten beantwortet', st.answers.toLocaleString('de-DE'), st.week.toLocaleString('de-DE') + ' in den letzten 7 Tagen'),
+      statTile('Richtig', st.rate === null ? '–' : Math.round(st.rate * 100) + ' %', 'ohne Schätzfragen · ' + st.correct.toLocaleString('de-DE') + ' richtig'),
+      statTile('Lerntage', st.days.toLocaleString('de-DE'), 'Tage mit mindestens einer Antwort'),
+      statTile('Serie', st.streak + (st.streak === 1 ? ' Tag' : ' Tage'), 'längste: ' + st.longestStreak + (st.longestStreak === 1 ? ' Tag' : ' Tage')),
+      statTile('Gescrollt', formatDistance(scrollStats.px), scrollStats.slides.toLocaleString('de-DE') + ' Karten weitergewischt'),
+      statTile('Themen, die sitzen', st.solid + ' von ' + st.topics, 'über alle Decks'),
+      statTile('Hä?-Karten', String(st.huh), st.saved + ' gemerkt · ' + st.notes + (st.notes === 1 ? ' eigene Notiz' : ' eigene Notizen'))
+    ];
+    document.getElementById('statsGrid').innerHTML = tiles.join('');
+    document.getElementById('statsNote').textContent = 'Gescrollt wird seit dem ' + new Date(scrollStats.since).toLocaleDateString('de-DE') +
+      ' gezählt (ca.-Wert: eine Karte entspricht etwa einer Bildschirmhöhe). Alles bleibt auf deinem Gerät.';
+  }
+
+  // =========================================================================
   // v12: SICHERUNG, PAPIERKORB, SPEICHER-SCHUTZ
   // =========================================================================
   /*
@@ -6890,7 +7131,7 @@
   }
 
   function syncSettingsDot() {
-    if (settingsTabDotEl) settingsTabDotEl.hidden = !backupNeedsReminder(Date.now());
+    if (settingsTabDotEl) settingsTabDotEl.hidden = !(backupNeedsReminder(Date.now()) || (typeof syncConflict !== 'undefined' && syncConflict));
   }
 
   function renderStorageStatus() {
@@ -6983,6 +7224,730 @@
     var clean = loadSettings();
     if (saved !== null) SafeStorage.setItem(SETTINGS_KEY, saved);
     return clean;
+  }
+
+  // ---- v12-5: Geräte-Sync und Teilen ------------------------------------------
+  /*
+   * Alles wird auf dem Gerät mit einem Schlüssel verschlüsselt, der aus dem Code abgeleitet ist.
+   * Der Server bekommt nur eine Kennung (Hash), einen Schreib-Nachweis (Hash) und Datensalat.
+   * Sync-Code (16 Zeichen): lesen und schreiben. Teilen-Code (12 Zeichen): nur lesen, eine Kopie eines Decks.
+   */
+  var SYNC_KEY = 'brainfeed_sync_v1';
+  var SHARES_KEY = 'brainfeed_shares_v1';
+  var CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  var SYNC_CODE_LEN = 16, SHARE_CODE_LEN = 12;
+  var SYNC_FIRST_DELAY_MS = 60000;   // erste Änderung → spätestens nach einer Minute hochladen
+  var SYNC_MIN_GAP_MS = 180000;      // beim Dauerlernen höchstens alle 3 Minuten (Gratis-Speicher: 1.000 Schreibvorgänge am Tag)
+  var syncState = loadSyncState();
+  var syncTimer = null, syncBusy = false, syncApplying = false;
+  var syncConflict = null;           // { rev, updatedAt, device } – zwei Stände, die Person entscheidet
+  var syncPreview = null;            // Vorschau beim Verbinden
+  var syncShowCode = false, syncUndoVisible = false, syncDeleteArmed = false, syncMsg = null;
+  var syncSupported = Boolean(window.crypto && window.crypto.subtle && window.TextEncoder);
+
+  function loadSyncState() {
+    var s = null;
+    try { s = JSON.parse(SafeStorage.getItem(SYNC_KEY)); } catch (e) { s = null; }
+    if (!s || typeof s !== 'object' || typeof s.code !== 'string' || !isValidCode(s.code, SYNC_CODE_LEN)) return { code: '' };
+    return {
+      code: s.code,
+      rev: Number.isInteger(s.rev) ? s.rev : 0,
+      at: typeof s.at === 'number' ? s.at : null,
+      pushedAt: typeof s.pushedAt === 'number' ? s.pushedAt : 0,
+      dirty: s.dirty === true,
+      seq: Number.isInteger(s.seq) ? s.seq : 0,
+      base: typeof s.base === 'string' ? s.base : '',
+      conflict: s.conflict && typeof s.conflict === 'object' ? s.conflict : null
+    };
+  }
+  function saveSyncState() {
+    if (syncState) syncState.conflict = syncConflict;
+    SafeStorage.setItem(SYNC_KEY, JSON.stringify(syncState || { code: '' }));
+  }
+
+  // -- Codes --
+  function makeCode(len) {
+    var b = crypto.getRandomValues(new Uint8Array(len)), out = '';
+    for (var i = 0; i < len; i++) out += CODE_ALPHABET[b[i] & 31];   // 256 / 32 – gleich verteilt
+    return out;
+  }
+  function formatCode(code) { return String(code || '').replace(/(.{4})(?=.)/g, '$1-'); }
+  /** Nimmt Eingaben wie „abcd efgh-…“ oder einen ganzen Link („…#deck=ABCD-…“). */
+  function normalizeCode(input) {
+    var s = String(input || '');
+    var m = s.match(/#deck=([A-Za-z0-9-]+)/);
+    return (m ? m[1] : s).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+  function isValidCode(code, len) {
+    return typeof code === 'string' && code.length === len && new RegExp('^[' + CODE_ALPHABET + ']+$').test(code);
+  }
+
+  // -- Verschlüsselung --
+  function bytesToHex(u8) { var s = ''; for (var i = 0; i < u8.length; i++) s += ('0' + u8[i].toString(16)).slice(-2); return s; }
+  function bytesToB64(u8) {
+    var s = '';
+    for (var i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function b64ToBytes(b64) {
+    var s = atob(b64), u8 = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+    return u8;
+  }
+  function sha256(str) {
+    return crypto.subtle.digest('SHA-256', new TextEncoder().encode(str)).then(function (b) { return new Uint8Array(b); });
+  }
+  /** Aus einem Code: Kennung für den Server, Schreib-Nachweis und Schlüssel – keiner lässt sich aus dem anderen zurückrechnen. */
+  function deriveCodeKeys(code, kind) {
+    var base = 'brainfeed:' + kind + ':';
+    return Promise.all([sha256(base + 'id:' + code), sha256(base + 'write:' + code), sha256(base + 'key:' + code)]).then(function (h) {
+      return crypto.subtle.importKey('raw', h[2], { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']).then(function (key) {
+        return { id: bytesToHex(h[0]).slice(0, 32), writeToken: bytesToHex(h[1]), key: key };
+      });
+    });
+  }
+  function streamBytes(u8, transform) {
+    return new Response(new Blob([u8]).stream().pipeThrough(transform)).arrayBuffer().then(function (b) { return new Uint8Array(b); });
+  }
+  function encryptPayload(obj, key, kind) {
+    var plain = new TextEncoder().encode(JSON.stringify(obj));
+    var canZip = typeof CompressionStream === 'function';
+    return (canZip ? streamBytes(plain, new CompressionStream('gzip')) : Promise.resolve(plain)).then(function (data) {
+      var iv = crypto.getRandomValues(new Uint8Array(12));
+      return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv, additionalData: new TextEncoder().encode('BrainFeed-' + kind) }, key, data).then(function (ct) {
+        var c = new Uint8Array(ct), out = new Uint8Array(14 + c.length);
+        out[0] = 1; out[1] = canZip ? 1 : 0; out.set(iv, 2); out.set(c, 14);
+        return bytesToB64(out);
+      });
+    });
+  }
+  function decryptPayload(blob, key, kind) {
+    var u8 = b64ToBytes(blob);
+    if (u8[0] !== 1) return Promise.reject(new Error('format'));
+    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8.subarray(2, 14), additionalData: new TextEncoder().encode('BrainFeed-' + kind) }, key, u8.subarray(14)).then(function (pt) {
+      var data = new Uint8Array(pt);
+      if (u8[1] === 1) {
+        if (typeof DecompressionStream !== 'function') throw new Error('old_device');
+        return streamBytes(data, new DecompressionStream('gzip'));
+      }
+      return data;
+    }).then(function (data) { return JSON.parse(new TextDecoder().decode(data)); });
+  }
+
+  function deviceLabel() {
+    var ua = navigator.userAgent || '';
+    if (/iPhone/.test(ua)) return 'iPhone';
+    if (/iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) return 'iPad';
+    if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Android-Handy' : 'Android-Tablet';
+    if (/Mac/.test(ua)) return 'Mac';
+    if (/Windows/.test(ua)) return 'Windows-PC';
+    if (/Linux/.test(ua)) return 'Linux-Rechner';
+    return 'Gerät';
+  }
+  function agoText(ts, now) {
+    if (!ts) return 'noch nie';
+    var min = Math.round((now - ts) / 60000);
+    if (min < 1) return 'gerade eben';
+    if (min < 60) return 'vor ' + min + ' Min.';
+    var h = Math.round(min / 60);
+    if (h < 24) return 'vor ' + h + ' Std.';
+    return 'am ' + formatDateTime(ts);
+  }
+  function inviteCodeFor(inputId) {
+    var el = inputId && document.getElementById(inputId);
+    var typed = el && el.value ? el.value.trim().toUpperCase() : '';
+    if (typed && typed !== settings.aiCode) { settings.aiCode = typed; saveSettings(); if (aiCodeInputEl) aiCodeInputEl.value = typed; }
+    return settings.aiCode || '';
+  }
+  function syncErrorText(status, body) {
+    var err = body && body.error;
+    if (status === 0) return 'Keine Verbindung zum Server. Bitte später noch einmal.';
+    if (err === 'invalid_code') return 'Der Einladungscode stimmt nicht.';
+    if (err === 'not_found') return 'Zu diesem Code gibt es nichts (mehr) auf dem Server.';
+    if (err === 'decrypt') return 'Der Code passt nicht – bitte genau prüfen.';
+    if (err === 'old_device') return 'Dieser Browser ist zu alt zum Entpacken. Bitte BrainFeed aktualisieren bzw. einen neueren Browser nutzen.';
+    if (err === 'forbidden') return 'Keine Berechtigung für diese Daten.';
+    if (status === 413) return 'Zu viele Daten für den Sync-Speicher.';
+    return 'Das hat nicht geklappt (' + (err || status) + ').';
+  }
+  function syncPost(path, payload) {
+    return aiPost(path, payload).catch(function () { return { status: 0, body: { error: 'offline' } }; }).then(function (r) {
+      // Abgelehnten Einladungscode nicht behalten – sonst verschwindet das Eingabefeld und er lässt sich nicht korrigieren
+      if (r.status === 401 && r.body && r.body.error === 'invalid_code' && payload && payload.code === settings.aiCode) {
+        settings.aiCode = '';
+        saveSettings();
+        if (aiCodeInputEl) aiCodeInputEl.value = '';
+      }
+      return r;
+    });
+  }
+
+  // -- Abgleich --
+  /** Fingerabdruck ohne Nebensachen (wann eine Karte zuletzt sichtbar war, gemischte Reihenfolge) –
+   *  nur Ansehen gilt so nicht als Änderung: keine Schein-Konflikte, keine unnötigen Uploads. */
+  function syncFingerprint(s) {
+    var copy = Object.assign({}, s);
+    delete copy.slideSeenAt; delete copy.choiceOrders;
+    var str = JSON.stringify(copy), h1 = 0x811c9dc5, h2 = 7;
+    for (var i = 0; i < str.length; i++) { var c = str.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619); h2 = (Math.imul(h2, 31) + c) | 0; }
+    return (h1 >>> 0).toString(16) + '.' + (h2 >>> 0).toString(16) + '.' + str.length;
+  }
+  /** Gibt es seit dem letzten Abgleich echte Änderungen hier? */
+  function syncHasRealChanges() {
+    if (!syncState.dirty) return false;
+    if (syncState.base && syncFingerprint(store) === syncState.base) {
+      syncState.dirty = false;
+      saveSyncState();
+      return false;
+    }
+    return true;
+  }
+  function syncMarkBase() { syncState.base = syncFingerprint(store); }
+  function syncPayload() { return { app: 'BrainFeed', kind: 'sync', format: 1, createdAt: Date.now(), store: store }; }
+
+  function syncNoteChange() {
+    if (!syncState || !syncState.code || syncApplying) return;
+    syncState.dirty = true;
+    syncState.seq = (syncState.seq || 0) + 1;
+    saveSyncState();
+    if (!syncTimer && !syncConflict) {
+      var wait = Math.max(SYNC_FIRST_DELAY_MS, SYNC_MIN_GAP_MS - (Date.now() - (syncState.pushedAt || 0)));
+      syncTimer = setTimeout(function () { syncTimer = null; syncPush(false); }, wait);
+    }
+  }
+
+  function syncPush(force) {
+    if (!syncState.code || syncBusy || (syncConflict && !force)) return Promise.resolve(false);
+    if (!force && !syncHasRealChanges()) return Promise.resolve(false);
+    syncBusy = true;
+    var seq = syncState.seq, base = syncFingerprint(store);
+    return deriveCodeKeys(syncState.code, 'sync').then(function (k) {
+      return encryptPayload(syncPayload(), k.key, 'sync').then(function (blob) {
+        return syncPost('/sync/push', { id: k.id, writeToken: k.writeToken, baseRev: syncState.rev, blob: blob, device: deviceLabel(), force: Boolean(force) });
+      });
+    }).then(function (r) {
+      syncBusy = false;
+      if (r.status === 200) {
+        syncState.rev = r.body.rev;
+        syncState.at = syncState.pushedAt = Date.now();
+        syncState.base = base;
+        if (syncState.seq === seq) syncState.dirty = false;
+        else syncNoteChange();
+        if (force) { syncConflict = null; syncSettingsDotSync(); }
+        saveSyncState();
+        renderSync();
+        return true;
+      }
+      if (r.status === 409 && r.body && r.body.error === 'conflict') {
+        if (!force && syncState.seq === seq && syncFingerprint(store) === syncState.base) {
+          return deriveCodeKeys(syncState.code, 'sync').then(function (k) { return syncPullApply(k, 'Neuer Stand von ' + (r.body.device || 'einem anderen Gerät') + ' geholt'); });
+        }
+        syncSetConflict(r.body);
+        return false;
+      }
+      if (r.status === 429) { setTimeout(function () { syncPush(force); }, 20000); return false; }
+      if (r.status === 404 || r.status === 403) { syncLost(); return false; }
+      return false;   // offline o. Ä.: beim nächsten Öffnen erneut
+    }).catch(function () { syncBusy = false; return false; });
+  }
+
+  /** Beim Start und beim Zurückkehren: Gibt es auf dem Server einen neueren Stand? */
+  function syncCheck() {
+    if (!syncState.code || syncBusy || syncConflict || !syncSupported) return Promise.resolve(null);
+    syncBusy = true;
+    return deriveCodeKeys(syncState.code, 'sync').then(function (k) {
+      return syncPost('/sync/meta', { id: k.id }).then(function (r) {
+        syncBusy = false;
+        if (r.status === 404) { syncLost(); return 'lost'; }
+        if (r.status !== 200) return null;
+        if (r.body.rev > syncState.rev) {
+          if (syncHasRealChanges()) { syncSetConflict(r.body); return 'conflict'; }
+          return syncPullApply(k, 'Neuer Stand von ' + (r.body.device || 'einem anderen Gerät') + ' geholt').then(function () { return 'pulled'; });
+        }
+        syncState.at = Date.now();
+        saveSyncState();
+        if (syncState.dirty) syncPush(false);
+        renderSync();
+        return 'same';
+      });
+    }).catch(function () { syncBusy = false; return null; });
+  }
+
+  function syncFetch(k) {
+    return syncPost('/sync/pull', { id: k.id }).then(function (r) {
+      if (r.status !== 200) return { error: syncErrorText(r.status, r.body), status: r.status };
+      return decryptPayload(r.body.blob, k.key, 'sync').then(function (payload) {
+        var clean = payload && payload.kind === 'sync' ? parseStoreText(payload.store) : null;
+        if (!clean) return { error: 'Der Stand auf dem Server ist nicht lesbar.' };
+        return { store: clean, rev: r.body.rev, updatedAt: r.body.updatedAt, device: r.body.device };
+      }, function (err) {
+        return { error: syncErrorText(0, { error: err && err.message === 'old_device' ? 'old_device' : 'decrypt' }) };
+      });
+    });
+  }
+
+  /** Ersetzt den Stand hier durch den vom Server – der bisherige bleibt für „Rückgängig“ liegen. */
+  function syncReplaceStore(newStore, rev) {
+    var before = JSON.stringify(store);
+    return SafetyDB.set('undo-sync', { at: Date.now(), store: before }).catch(function () {}).then(function () {
+      syncApplying = true;
+      store = newStore;
+      saveStore(store, STORE_KEY);
+      syncApplying = false;
+      syncState.rev = rev;
+      syncState.at = Date.now();
+      syncState.dirty = false;
+      syncMarkBase();
+      saveSyncState();
+      feedDirty = true;
+      if (!isModalOpen) buildFeed(currentMode === 'feed' ? 'feed' : currentMode, false);
+      else { renderDecksList(); renderDeckDetail(); }
+    });
+  }
+
+  function syncPullApply(k, toastText) {
+    syncBusy = true;
+    return syncFetch(k).then(function (res) {
+      syncBusy = false;
+      if (res.error) { if (res.status === 404) syncLost(); return false; }
+      return syncReplaceStore(res.store, res.rev).then(function () {
+        renderSync();
+        if (toastText) showToast(toastText);
+        return true;
+      });
+    }).catch(function () { syncBusy = false; return false; });
+  }
+
+  function syncSetConflict(info) {
+    syncConflict = { rev: info.rev, updatedAt: info.updatedAt, device: info.device || 'einem anderen Gerät' };
+    saveSyncState();
+    syncSettingsDotSync();
+    renderSync();
+    showToast('Sync: zwei verschiedene Stände – bitte in den Einstellungen wählen');
+  }
+
+  function syncLost() {
+    syncState = { code: '' };
+    syncConflict = null;
+    syncMsg = { kind: 'warn', text: 'Der Sync wurde auf einem anderen Gerät beendet. Dein Stand hier bleibt erhalten.' };
+    saveSyncState();
+    syncSettingsDotSync();
+    renderSync();
+  }
+
+  function syncSettingsDotSync() { syncSettingsDot(); }
+
+  // -- Einrichten, Verbinden, Beenden --
+  function syncSetup() {
+    var invite = inviteCodeFor('syncInviteInput');
+    if (!invite) { syncMsg = { kind: 'error', text: 'Zum Einrichten brauchst du deinen Einladungscode.' }; renderSync(); return Promise.resolve(false); }
+    var code = makeCode(SYNC_CODE_LEN), base = syncFingerprint(store);
+    syncMsg = { kind: '', text: 'Wird eingerichtet …' }; renderSync();
+    return deriveCodeKeys(code, 'sync').then(function (k) {
+      return encryptPayload(syncPayload(), k.key, 'sync').then(function (blob) {
+        return syncPost('/sync/create', { code: invite, id: k.id, writeToken: k.writeToken, blob: blob, device: deviceLabel() });
+      });
+    }).then(function (r) {
+      if (r.status !== 200) { syncMsg = { kind: 'error', text: syncErrorText(r.status, r.body) }; renderSync(); return false; }
+      syncState = { code: code, rev: r.body.rev, at: Date.now(), pushedAt: Date.now(), dirty: false, seq: 0, base: base };
+      syncConflict = null;
+      syncShowCode = true;
+      syncMsg = null;
+      saveSyncState();
+      renderSync();
+      showToast('Sync eingerichtet');
+      return true;
+    });
+  }
+
+  function syncConnectPreview() {
+    var input = document.getElementById('syncCodeInput');
+    var code = normalizeCode(input && input.value);
+    if (isValidCode(code, SHARE_CODE_LEN)) { syncMsg = { kind: 'error', text: 'Das ist ein Teilen-Code für ein Deck. Den gibst du unter „Stoff laden“ → „Geteiltes Deck laden“ ein.' }; renderSync(); return Promise.resolve(false); }
+    if (!isValidCode(code, SYNC_CODE_LEN)) { syncMsg = { kind: 'error', text: 'Ein Sync-Code hat 16 Zeichen, z. B. ABCD-EFGH-JKLM-NPQR.' }; renderSync(); return Promise.resolve(false); }
+    syncMsg = { kind: '', text: 'Wird geholt …' }; renderSync();
+    return deriveCodeKeys(code, 'sync').then(function (k) { return syncFetch(k); }).then(function (res) {
+      if (res.error) { syncMsg = { kind: 'error', text: res.error }; renderSync(); return false; }
+      res.code = code;
+      syncPreview = res;
+      syncMsg = null;
+      renderSync();
+      return true;
+    });
+  }
+
+  function syncConnectConfirm() {
+    var p = syncPreview;
+    if (!p) return Promise.resolve(false);
+    syncState = { code: p.code, rev: p.rev, at: Date.now(), pushedAt: 0, dirty: false, seq: 0 };
+    syncConflict = null;
+    syncPreview = null;
+    return syncReplaceStore(p.store, p.rev).then(function () {
+      syncUndoVisible = true;
+      renderSync();
+      renderBackup();
+      showToast('Verbunden – Stand übernommen');
+      return true;
+    });
+  }
+
+  function syncResolve(choice) {
+    if (!syncConflict) return Promise.resolve(false);
+    if (choice === 'mine') return syncPush(true).then(function (ok) { if (ok) showToast('Stand von hier gilt jetzt überall'); return ok; });
+    return deriveCodeKeys(syncState.code, 'sync').then(function (k) {
+      return syncFetch(k).then(function (res) {
+        if (res.error) { syncMsg = { kind: 'error', text: res.error }; renderSync(); return false; }
+        syncConflict = null;
+        return syncReplaceStore(res.store, res.rev).then(function () {
+          syncUndoVisible = true;
+          syncSettingsDotSync();
+          renderSync();
+          showToast('Stand von ' + (res.device || 'dem anderen Gerät') + ' übernommen');
+          return true;
+        });
+      });
+    });
+  }
+
+  function syncUndo() {
+    return SafetyDB.get('undo-sync').then(function (snap) {
+      var back = snap && parseStoreText(snap.store);
+      if (!back) { showToast('Kein vorheriger Stand mehr vorhanden'); return false; }
+      store = back;
+      saveStore(store, STORE_KEY);   // zählt als Änderung → wird beim nächsten Abgleich hochgeladen
+      feedDirty = true;
+      syncUndoVisible = false;
+      renderSync();
+      renderDecksList(); renderDeckDetail();
+      showToast('Vorheriger Stand zurückgeholt');
+      return SafetyDB.del('undo-sync').then(function () { return true; });
+    });
+  }
+
+  function syncLeave(deleteOnServer) {
+    var code = syncState.code;
+    var done = function () {
+      syncState = { code: '' };
+      syncConflict = null; syncShowCode = false; syncDeleteArmed = false;
+      if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
+      saveSyncState();
+      syncSettingsDotSync();
+      renderSync();
+      showToast(deleteOnServer ? 'Sync gelöscht – deine Daten hier bleiben' : 'Sync auf diesem Gerät beendet');
+      return true;
+    };
+    if (!deleteOnServer || !code) return Promise.resolve(done());
+    return deriveCodeKeys(code, 'sync').then(function (k) {
+      return syncPost('/sync/delete', { id: k.id, writeToken: k.writeToken });
+    }).then(function (r) {
+      if (r.status === 200 || r.status === 404) return done();
+      syncMsg = { kind: 'error', text: syncErrorText(r.status, r.body) }; renderSync();
+      return false;
+    });
+  }
+
+  function storeSummary(s) {
+    var concepts = s.decks.reduce(function (n, d) { return n + (d.concepts || []).length; }, 0);
+    var answers = (s.attempts || []).length;
+    return s.decks.length + (s.decks.length === 1 ? ' Deck' : ' Decks') + ' · ' + concepts + (concepts === 1 ? ' Thema' : ' Themen') + ' · ' +
+      answers.toLocaleString('de-DE') + (answers === 1 ? ' Antwort' : ' Antworten');
+  }
+
+  function renderSync() {
+    var el = document.getElementById('syncBody');
+    if (!el) return;
+    var now = Date.now(), h = '';
+    var msg = syncMsg ? '<p class="sync-msg' + (syncMsg.kind ? ' is-' + syncMsg.kind : '') + '">' + escapeHtml(syncMsg.text) + '</p>' : '';
+    var inviteField = settings.aiCode ? '' :
+      '<label class="field-label" for="syncInviteInput">Einladungscode</label>' +
+      '<input id="syncInviteInput" class="field-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="z. B. LENA-7K3M" />';
+    if (!syncSupported) {
+      el.innerHTML = '<p class="settings-desc">Dieser Browser kann nicht verschlüsseln – Sync geht hier leider nicht.</p>';
+      return;
+    }
+    if (!syncState.code) {
+      h += '<p class="settings-desc">Lerne auf Handy, Tablet und Laptop mit demselben Stand. Deine Daten werden auf dem Gerät verschlüsselt – der Server sieht nur Datensalat.</p>';
+      if (syncPreview) {
+        h += '<div class="backup-preview"><p class="backup-preview-text">Stand von ' + escapeHtml(syncPreview.device || 'einem Gerät') + ' (' + escapeHtml(agoText(syncPreview.updatedAt, now)) + ')<br>' + escapeHtml(storeSummary(syncPreview.store)) + '</p>' +
+          '<p class="settings-desc">Dieser Stand ersetzt, was gerade auf diesem Gerät ist. Dein jetziger Stand wird vorher zwischengespeichert – du kannst es rückgängig machen.</p>' +
+          '<div class="settings-actions"><button type="button" class="ui-btn ui-btn-secondary" data-sync="cancel">Abbrechen</button>' +
+          '<button type="button" class="ui-btn ui-btn-primary" data-sync="connect-confirm">Übernehmen &amp; verbinden</button></div></div>';
+      } else {
+        h += '<span class="field-label">Schon auf einem anderen Gerät eingerichtet?</span>' +
+          '<div class="sync-row"><input id="syncCodeInput" class="field-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Sync-Code (16 Zeichen)" />' +
+          '<button type="button" class="ui-btn ui-btn-secondary" data-sync="connect">Verbinden</button></div>' +
+          '<span class="field-label" style="margin-top:14px;">Oder hier neu einrichten</span>' + inviteField +
+          '<div class="settings-actions"><button type="button" class="ui-btn ui-btn-primary" data-sync="setup">Sync einrichten</button></div>';
+      }
+      el.innerHTML = h + msg;
+      return;
+    }
+    if (syncConflict) {
+      h += '<div class="backup-preview sync-conflict"><p class="backup-preview-text">Zwei verschiedene Stände</p>' +
+        '<p class="settings-desc">Auf ' + escapeHtml(syncConflict.device) + ' wurde ' + escapeHtml(agoText(syncConflict.updatedAt, now)) + ' gelernt, und hier gibt es Änderungen, die noch nicht abgeglichen sind. Welcher Stand soll gelten? Der andere wird ersetzt (der Stand von hier bleibt zum Rückgängigmachen liegen).</p>' +
+        '<div class="settings-actions"><button type="button" class="ui-btn ui-btn-secondary" data-sync="keep-mine">Stand von hier</button>' +
+        '<button type="button" class="ui-btn ui-btn-primary" data-sync="take-theirs">Stand von ' + escapeHtml(syncConflict.device) + '</button></div></div>';
+    }
+    var status = syncHasRealChanges() ? 'Verbunden · Änderungen werden gleich hochgeladen' : 'Verbunden · abgeglichen ' + agoText(syncState.at, now);
+    h += '<p class="backup-status">' + escapeHtml(status) + '</p>' +
+      '<p class="settings-desc">Auf jedem weiteren Gerät: Einstellungen → Geräte-Sync → Sync-Code eingeben. Wer den Code hat, kann deinen Stand lesen und ändern – gib ihn niemandem.</p>';
+    h += syncShowCode
+      ? '<div class="sync-code-row"><code class="sync-code">' + escapeHtml(formatCode(syncState.code)) + '</code><button type="button" class="ui-btn ui-btn-secondary" data-sync="copy">Kopieren</button></div>'
+      : '';
+    h += '<div class="settings-actions">' +
+      '<button type="button" class="ui-btn ui-btn-secondary" data-sync="toggle-code">' + (syncShowCode ? 'Code verbergen' : 'Sync-Code anzeigen') + '</button>' +
+      '<button type="button" class="ui-btn ui-btn-secondary" data-sync="now">Jetzt abgleichen</button></div>';
+    if (syncUndoVisible) h += '<div class="backup-undo"><span>Stand übernommen.</span><button type="button" class="ui-btn ui-btn-secondary" data-sync="undo">Rückgängig</button></div>';
+    h += '<div class="settings-actions sync-leave">' +
+      '<button type="button" class="ui-btn ui-btn-secondary" data-sync="leave">Auf diesem Gerät beenden</button>' +
+      '<button type="button" class="ui-btn ui-btn-secondary' + (syncDeleteArmed ? ' is-danger' : '') + '" data-sync="delete">' + (syncDeleteArmed ? 'Wirklich überall löschen?' : 'Sync löschen') + '</button></div>';
+    el.innerHTML = h + msg;
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return false; });
+    return Promise.resolve(false);
+  }
+
+  document.getElementById('syncBox').addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest('[data-sync]') : null;
+    if (!btn) return;
+    var a = btn.getAttribute('data-sync');
+    if (a !== 'delete') syncDeleteArmed = false;
+    if (a !== 'connect' && a !== 'setup') syncMsg = null;
+    if (a === 'setup') syncSetup();
+    else if (a === 'connect') syncConnectPreview();
+    else if (a === 'connect-confirm') syncConnectConfirm();
+    else if (a === 'cancel') { syncPreview = null; renderSync(); }
+    else if (a === 'keep-mine') syncResolve('mine');
+    else if (a === 'take-theirs') syncResolve('theirs');
+    else if (a === 'toggle-code') { syncShowCode = !syncShowCode; renderSync(); }
+    else if (a === 'copy') copyText(formatCode(syncState.code)).then(function (ok) { showToast(ok ? 'Sync-Code kopiert' : 'Kopieren ging nicht – bitte abschreiben'); });
+    else if (a === 'now') {
+      syncMsg = { kind: '', text: 'Wird abgeglichen …' }; renderSync();
+      var run = syncHasRealChanges() ? syncCheck().then(function (r) { return r === 'same' || r === null ? syncPush(false) : r; }) : syncCheck();
+      run.then(function () { syncMsg = null; renderSync(); });
+    }
+    else if (a === 'undo') syncUndo();
+    else if (a === 'leave') syncLeave(false);
+    else if (a === 'delete') { if (!syncDeleteArmed) { syncDeleteArmed = true; renderSync(); } else syncLeave(true); }
+  });
+
+  document.addEventListener('visibilitychange', function () {
+    if (!syncState.code) return;
+    if (document.visibilityState === 'hidden') { if (syncState.dirty && !syncConflict) syncPush(false); }
+    else syncCheck();
+  });
+  window.addEventListener('online', function () { if (syncState.code) syncCheck(); });
+
+  // -- Deck teilen (nur lesen) --
+  function loadShares() {
+    var list = null;
+    try { list = JSON.parse(SafeStorage.getItem(SHARES_KEY)); } catch (e) { list = null; }
+    if (!Array.isArray(list)) return [];
+    var now = Date.now();
+    return list.filter(function (s) { return s && typeof s.deckId === 'string' && isValidCode(s.code, SHARE_CODE_LEN) && typeof s.writeToken === 'string' && s.expiresAt > now; });
+  }
+  function saveShares(list) { SafeStorage.setItem(SHARES_KEY, JSON.stringify(list)); }
+  function shareFor(deckId) { return loadShares().filter(function (s) { return s.deckId === deckId; })[0] || null; }
+  function shareLink(code) { return location.href.split('#')[0].split('?')[0] + '#deck=' + formatCode(code); }
+
+  /** Nur die Karten – kein Lernstand, keine eigenen Notizen, kein Prüfungsdatum, keine Kennungen. */
+  function sharePayload(deck) {
+    return {
+      app: 'BrainFeed', kind: 'share', format: 1, createdAt: Date.now(),
+      deck: {
+        title: deck.title,
+        concepts: (deck.concepts || []).map(function (c) {
+          return {
+            sourceId: c.sourceId || '', title: c.title, sourceRef: c.sourceRef || '',
+            slides: (c.slides || []).map(function (sl) {
+              var o = Object.assign({}, sl);
+              delete o.id; delete o.conceptId;
+              return o;
+            })
+          };
+        })
+      }
+    };
+  }
+
+  /** Geteiltes Deck prüfen und als neue Kopie (eigene Kennungen) vorbereiten. */
+  function parseSharedDeck(payload) {
+    if (!payload || payload.app !== 'BrainFeed' || payload.kind !== 'share' || !payload.deck) return null;
+    var d = payload.deck;
+    var clean = parseStoreText({ decks: [{ title: d.title, inFeed: true, concepts: (Array.isArray(d.concepts) ? d.concepts : []).map(function (c) {
+      return { sourceId: c && c.sourceId, title: c && c.title, sourceRef: c && c.sourceRef, slides: c && Array.isArray(c.slides) ? c.slides.map(function (sl) {
+        var o = Object.assign({}, sl); delete o.id; delete o.conceptId; return o;
+      }) : [] };
+    }) }] });
+    return clean && clean.decks.length === 1 ? clean.decks[0] : null;
+  }
+
+  function addSharedDeck(targetStore, deck, collectionId) {
+    deck.inFeed = true;
+    deck.createdAt = Date.now();
+    deck.examDate = null;
+    deck.collectionId = collectionId && findCollection(targetStore, collectionId) ? collectionId : null;
+    var titles = {};
+    targetStore.decks.forEach(function (d) { titles[d.title] = true; });
+    if (titles[deck.title]) { var n = 2; while (titles[deck.title + ' (' + n + ')']) n++; deck.title = deck.title + ' (' + n + ')'; }
+    targetStore.decks.push(deck);
+    deck.concepts.forEach(function (c) { ensureConceptState(targetStore, c.id); });
+    targetStore.activeDeckId = deck.id;
+    return deck;
+  }
+
+  var shareBusy = false;
+  function shareCreate(deck) {
+    if (shareBusy) return Promise.resolve(false);
+    var invite = inviteCodeFor('shareInviteInput');
+    if (!invite) { showToast('Zum Teilen brauchst du deinen Einladungscode'); renderDeckDetail(); return Promise.resolve(false); }
+    var code = makeCode(SHARE_CODE_LEN);
+    var wt = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));   // nur dieses Gerät kann das Teilen beenden
+    shareBusy = true;
+    return deriveCodeKeys(code, 'share').then(function (k) {
+      return encryptPayload(sharePayload(deck), k.key, 'share').then(function (blob) {
+        return syncPost('/share/create', { code: invite, id: k.id, writeToken: wt, blob: blob });
+      });
+    }).then(function (r) {
+      shareBusy = false;
+      if (r.status !== 200) { showToast(syncErrorText(r.status, r.body)); return false; }
+      var list = loadShares().filter(function (s) { return s.deckId !== deck.id; });
+      list.push({ deckId: deck.id, title: deck.title, code: code, writeToken: wt, createdAt: Date.now(), expiresAt: r.body.expiresAt });
+      saveShares(list);
+      renderDeckDetail();
+      showToast('Deck geteilt');
+      return true;
+    }).catch(function () { shareBusy = false; showToast('Teilen hat nicht geklappt'); return false; });
+  }
+
+  function shareStop(deckId) {
+    var s = shareFor(deckId);
+    if (!s) return Promise.resolve(false);
+    return deriveCodeKeys(s.code, 'share').then(function (k) {
+      return syncPost('/share/delete', { id: k.id, writeToken: s.writeToken });
+    }).then(function (r) {
+      if (r.status !== 200 && r.status !== 404) { showToast(syncErrorText(r.status, r.body)); return false; }
+      saveShares(loadShares().filter(function (x) { return x.deckId !== deckId; }));
+      renderDeckDetail();
+      showToast('Teilen beendet – der Code gilt nicht mehr');
+      return true;
+    });
+  }
+
+  function shareSend(deckId) {
+    var s = shareFor(deckId);
+    if (!s) return;
+    var text = 'Lerndeck „' + s.title + '“ für BrainFeed – öffnen oder in BrainFeed unter „Stoff laden“ den Code ' + formatCode(s.code) + ' eingeben:';
+    if (navigator.share && isTouchDevice()) {
+      navigator.share({ title: s.title, text: text, url: shareLink(s.code) }).catch(function () {});
+      return;
+    }
+    copyText(text + ' ' + shareLink(s.code)).then(function (ok) { showToast(ok ? 'Link kopiert' : 'Kopieren ging nicht'); });
+  }
+
+  function shareSectionHtml(deck) {
+    var s = shareFor(deck.id);
+    var h = '<span class="field-label" style="margin-top:6px;">Teilen</span>';
+    if (!s) {
+      return h + '<p class="plan-note">Andere bekommen eine Kopie der Karten – ohne deinen Lernstand, deine Markierungen und Notizen. Der Code gilt 90 Tage.</p>' +
+        (settings.aiCode ? '' : '<input id="shareInviteInput" class="field-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Einladungscode" style="margin-bottom:8px;" />') +
+        '<button type="button" class="ui-btn ui-btn-secondary" data-share="create">' + (shareBusy ? 'Wird geteilt …' : 'Deck teilen') + '</button>';
+    }
+    return h + '<div class="sync-code-row"><code class="sync-code">' + escapeHtml(formatCode(s.code)) + '</code>' +
+      '<button type="button" class="ui-btn ui-btn-secondary" data-share="send">Senden</button></div>' +
+      '<p class="plan-note">Gilt bis ' + escapeHtml(formatDateTime(s.expiresAt).split(',')[0]) + '. Spätere Änderungen am Deck sind nicht enthalten – dafür beenden und neu teilen.</p>' +
+      '<button type="button" class="ui-btn ui-btn-secondary" data-share="stop">Teilen beenden</button>';
+  }
+
+  deckDetailEl.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest('[data-share]') : null;
+    if (!btn) return;
+    var deck = getActiveDeck();
+    if (!deck) return;
+    var a = btn.getAttribute('data-share');
+    if (a === 'create') { if (!syncSupported) { showToast('Dieser Browser kann nicht verschlüsseln'); return; } btn.textContent = 'Wird geteilt …'; shareCreate(deck); }
+    else if (a === 'send') shareSend(deck.id);
+    else if (a === 'stop') shareStop(deck.id);
+  });
+
+  // -- Geteiltes Deck empfangen (ohne Einladungscode) --
+  var sharePending = null;
+  function shareReceivePreview(raw) {
+    var code = normalizeCode(raw);
+    var msgEl = document.getElementById('shareImportMsg');
+    function fail(t) { sharePending = null; renderShareImport(); msgEl.textContent = t; msgEl.className = 'sync-msg is-error'; return false; }
+    if (isValidCode(code, SYNC_CODE_LEN)) return Promise.resolve(fail('Das ist ein Sync-Code. Den gibst du unter Einstellungen → Geräte-Sync ein.'));
+    if (!isValidCode(code, SHARE_CODE_LEN)) return Promise.resolve(fail('Ein Teilen-Code hat 12 Zeichen, z. B. ABCD-EFGH-JKLM.'));
+    if (!syncSupported) return Promise.resolve(fail('Dieser Browser kann nicht entschlüsseln.'));
+    msgEl.textContent = 'Wird geholt …'; msgEl.className = 'sync-msg';
+    return deriveCodeKeys(code, 'share').then(function (k) {
+      return syncPost('/share/get', { id: k.id }).then(function (r) {
+        if (r.status !== 200) return fail(r.status === 404 ? 'Zu diesem Code gibt es kein Deck (mehr). Geteilte Decks gelten 90 Tage.' : syncErrorText(r.status, r.body));
+        return decryptPayload(r.body.blob, k.key, 'share').then(function (payload) {
+          var deck = parseSharedDeck(payload);
+          if (!deck) return fail('Das geteilte Deck ist nicht lesbar.');
+          sharePending = deck;
+          msgEl.textContent = ''; msgEl.className = 'sync-msg';
+          renderShareImport();
+          return true;
+        }, function () { return fail('Der Code passt nicht – bitte genau prüfen.'); });
+      });
+    });
+  }
+
+  function renderShareImport() {
+    var box = document.getElementById('shareImportPreview');
+    if (!box) return;
+    if (!sharePending) { box.hidden = true; box.innerHTML = ''; return; }
+    var d = sharePending;
+    var cards = d.concepts.reduce(function (n, c) { return n + c.slides.length; }, 0);
+    var cols = store.collections || [];
+    box.innerHTML = '<p class="backup-preview-text">„' + escapeHtml(d.title) + '“<br>' + d.concepts.length + (d.concepts.length === 1 ? ' Thema' : ' Themen') + ' · ' + cards + ' Karten</p>' +
+      (cols.length ? '<label class="field-label" for="shareCollectionSelect">In Sammlung</label><select id="shareCollectionSelect" class="field-select">' + collectionOptionsHtml(null) + '</select>' : '') +
+      '<div class="settings-actions"><button type="button" class="ui-btn ui-btn-secondary" data-share-in="cancel">Abbrechen</button>' +
+      '<button type="button" class="ui-btn ui-btn-primary" data-share-in="add">Deck übernehmen</button></div>';
+    box.hidden = false;
+  }
+
+  document.getElementById('shareImportBtn').addEventListener('click', function () {
+    shareReceivePreview(document.getElementById('shareCodeInput').value);
+  });
+  document.getElementById('shareCodeInput').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); shareReceivePreview(e.target.value); }
+  });
+  document.getElementById('shareImportPreview').addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest('[data-share-in]') : null;
+    if (!btn) return;
+    if (btn.getAttribute('data-share-in') === 'add' && sharePending) {
+      var sel = document.getElementById('shareCollectionSelect');
+      var deck = addSharedDeck(store, sharePending, sel ? sel.value : null);
+      saveStore(store, STORE_KEY);
+      feedDirty = true;
+      sharePending = null;
+      document.getElementById('shareCodeInput').value = '';
+      renderShareImport();
+      showToast('„' + deck.title + '“ übernommen');
+      setModalTab('decks');
+      return;
+    }
+    sharePending = null;
+    renderShareImport();
+  });
+
+  /** Link „…#deck=CODE“: Studio öffnen und das Deck gleich anzeigen. */
+  function shareCheckLink() {
+    var m = String(location.hash || '').match(/#deck=([A-Za-z0-9-]+)/);
+    if (!m) return;
+    if (window.history && history.replaceState) history.replaceState(history.state, '', location.pathname + location.search);
+    openModal('import');
+    var input = document.getElementById('shareCodeInput');
+    input.value = formatCode(normalizeCode(m[1]));
+    shareReceivePreview(input.value).then(function () {
+      var sec = document.getElementById('shareImportSection');
+      if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'start' });
+    });
   }
 
   // ---- Papierkorb -------------------------------------------------------------
@@ -7365,15 +8330,29 @@
   var AI_SOURCE_HINT = 'Die angehängten Dateien (Fotos oder PDF) sind das Skript – Fotos in der Reihenfolge der Seiten. ' +
     'Ist keine Seitenzahl erkennbar, nenne als Skriptstelle „Foto N“ (N = Nummer des Bildes).';
 
-  var AI_OUTLINE_PROMPT = [
-    'Erstelle die Gliederung für ein Lerndeck der App BrainFeed.',
-    AI_SOURCE_HINT,
-    'Lies das Skript vollständig und liste ALLE prüfungsrelevanten Konzepte – je Konzept ein abgegrenzter Gedanke, den man abfragen kann. ' +
-      'Lass Organisatorisches, Gliederung und Literaturlisten weg. Höchstens 60 Konzepte; fasse Kleinigkeiten zusammen.',
-    'Gib zu jedem Konzept die genaue Skriptstelle an (Kapitel und Seite).',
-    'Antworte AUSSCHLIESSLICH mit gültigem JSON, ohne Erklärtext:',
-    '{ "title": "Kurzer Titel des Decks", "conceptList": [ { "id": "c1", "title": "Konzeptname", "sourceRef": "Kap. 1.1, S. 3" } ] }'
-  ].join('\n');
+  /**
+   * D5: Gliederungs-Auftrag mit klarer Körnung. „Kompakt“ fasst zu Kernthemen zusammen (Richtwert ≈ 0,6 Themen je Seite),
+   * „Ausführlich“ macht auch wichtige Details zu eigenen Themen (≈ 1,5 je Seite).
+   */
+  function aiOutlinePrompt(detail, pages) {
+    var p = Math.max(1, pages || 1);
+    var compact = detail !== 'detailed';
+    var target = compact ? Math.min(25, Math.max(3, Math.round(p * 0.6))) : Math.min(60, Math.max(6, Math.round(p * 1.5)));
+    var max = compact ? Math.min(30, target + 5) : 60;
+    return [
+      'Erstelle die Gliederung für ein Lerndeck der App BrainFeed.',
+      AI_SOURCE_HINT,
+      compact
+        ? 'Fasse den Stoff zu Kernthemen zusammen: Ein Thema ist ein prüfbarer Kerngedanke, den man in 1–2 Sätzen erklären kann. ' +
+          'Details, Beispiele, Aufzählungen und Unterpunkte gehören zum passenden Thema und sind kein eigenes Thema. Mehrere Folien zum selben Gedanken ergeben ein Thema.'
+        : 'Gliedere ausführlich: Jeder prüfungsrelevante Gedanke wird ein eigenes Thema, auch wichtige Details, Definitionen und Unterscheidungen. Kleinigkeiten ohne Prüfungswert lässt du weg.',
+      'Richtwert für dieses Dokument (' + p + (p === 1 ? ' Seite' : ' Seiten') + '): etwa ' + target + ' Themen, höchstens ' + max + '.',
+      'Lass Organisatorisches, Gliederung und Literaturlisten weg.',
+      'Gib zu jedem Thema die genaue Skriptstelle an (Kapitel und Seite).',
+      'Antworte AUSSCHLIESSLICH mit gültigem JSON, ohne Erklärtext:',
+      '{ "title": "Kurzer Titel des Decks", "conceptList": [ { "id": "c1", "title": "Konzeptname", "sourceRef": "Kap. 1.1, S. 3" } ] }'
+    ].join('\n');
+  }
 
   /** Regeln und Konzept-Schema kommen aus dem bewährten Import-Prompt – so gibt es nur eine Quelle. */
   var AI_CARDS_PROMPT = (function () {
@@ -7420,6 +8399,15 @@
   var aiTitleInputEl = document.getElementById('aiTitleInput');
   var aiDiscardBtn = document.getElementById('aiDiscardBtn');
   var aiAcceptBtn = document.getElementById('aiAcceptBtn');
+  var aiResumeBtn = document.getElementById('aiResumeBtn');
+  var aiRetryBtn = document.getElementById('aiRetryBtn');
+  var aiCollectionWrapEl = document.getElementById('aiCollectionWrap');
+  var aiCollectionSelectEl = document.getElementById('aiCollectionSelect');
+  var aiDetailHintEl = document.getElementById('aiDetailHint');
+  var aiJob = null;          // laufender/fertiger Import: { jobId, title, list, concepts, attempted, missing, … }
+  var aiJobFiles = null;     // Dateien des Imports (für das Fortsetzen; liegen nur auf dem Gerät)
+  var aiStreamError = null;
+  var aiProgress = null;     // { done, of }
 
   var aiFiles = [];        // { name, kind: 'image'|'pdf', mediaType, data (base64), pages, thumb }
   var aiResult = null;     // { parsed, dropped } – geprüftes Deck für die Vorschau
@@ -7438,14 +8426,14 @@
     return m && m.length ? m.length : 1;
   }
 
-  /** Nur das Nötigste geht an den Server: Code, die beiden Aufträge, Dateien (ohne Namen/Vorschaubild). */
-  function aiBuildPayload(files) {
-    return {
+  /** Nur das Nötigste geht an den Server: Code, die beiden Aufträge, Dateien (ohne Namen/Vorschaubild), ggf. Fortsetzung. */
+  function aiBuildPayload(files, extra) {
+    return Object.assign({
       code: settings.aiCode,
-      outlinePrompt: AI_OUTLINE_PROMPT,
+      outlinePrompt: aiOutlinePrompt(settings.aiDetail, aiPages(files)),
       cardsPrompt: AI_CARDS_PROMPT,
       files: files.map(function (f) { return { mediaType: f.mediaType, data: f.data }; })
-    };
+    }, extra || {});
   }
 
   function aiQuotaText(q) {
@@ -7473,6 +8461,9 @@
       case 'not_configured': return 'Der Server ist noch nicht fertig eingerichtet (Schlüssel oder Speicher fehlt).';
       case 'no_concepts': return 'Die KI hat in den Dateien keine Lerninhalte gefunden. Es wurden keine Seiten berechnet.';
       case 'generation_failed': return 'Die KI konnte keine Karten erstellen – bitte nochmal versuchen. Es wurden keine Seiten berechnet.';
+      case 'job_expired': return 'Der unterbrochene Import ist abgelaufen (älter als 2 Stunden).';
+      case 'job_mismatch': return 'Die Dateien passen nicht mehr zum unterbrochenen Import.';
+      case 'job_exhausted': return 'Der Import wurde zu oft unterbrochen.';
       case 'bad_file_type': return 'Dieses Dateiformat geht nicht – bitte Foto (JPG/PNG) oder PDF.';
     }
     return 'Fehler beim KI-Server (' + status + ').';
@@ -7496,7 +8487,19 @@
     aiCameraBtn.disabled = aiBusy;
     aiPickBtn.disabled = aiBusy;
     aiPreviewEl.hidden = !aiResult;
+    aiResumeBtn.hidden = !(aiJob && !aiJob.ready && !aiBusy);
+    aiRetryBtn.disabled = aiBusy;
     aiQuotaEl.textContent = aiQuotaText(aiQuota);
+    var detail = settings.aiDetail === 'detailed' ? 'detailed' : 'compact';
+    Array.prototype.forEach.call(document.querySelectorAll('[data-ai-detail]'), function (b) {
+      var on = b.dataset.aiDetail === detail;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+      b.disabled = aiBusy;
+    });
+    aiDetailHintEl.textContent = detail === 'detailed'
+      ? 'Mehr Themen – auch wichtige Details und Definitionen einzeln.'
+      : 'Wenige, zusammengefasste Kernthemen – gut für den Überblick.';
   }
 
   function aiRenderFiles() {
@@ -7606,28 +8609,130 @@
     }).catch(function () { aiSyncUI(); return null; });
   }
 
+  // ---- D4: Themen reparieren statt verwerfen ----------------------------------
+  function aiStr(v) { return typeof v === 'string' && v.trim().length > 0; }
+  function aiPlain(t) { return String(t || '').replace(/\*\*/g, '').trim(); }
+  function aiSentences(t) {
+    var m = aiPlain(t).match(/[^.!?]+[.!?]?/g) || [];
+    return m.map(function (x) { return x.trim(); }).filter(function (x) { return x.length > 2; });
+  }
+  /** Sucht eine Phrase locker (Groß/klein, Leerzeichen, Satzzeichen am Rand) und liefert die genaue Stelle im Text. */
+  function aiFindLoosePhrase(text, phrase) {
+    var words = String(phrase || '').replace(/^[\s„“"'.,;:!?()]+|[\s„“"'.,;:!?()]+$/g, '').split(/\s+/).filter(Boolean);
+    if (!words.length) return '';
+    var re;
+    try { re = new RegExp(words.map(function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('\\s+'), 'i'); } catch (err) { return ''; }
+    var m = re.exec(String(text || ''));
+    return m ? m[0] : '';
+  }
+
   /**
-   * Fehlertolerant prüfen: Besteht das ganze Deck die Prüfung, wird es so genommen. Sonst wird jedes Thema
-   * einzeln geprüft – fehlerhafte fallen heraus (mit Namen), der Rest kommt durch.
+   * Repariert ein Thema: kaputte Karten werden korrigiert oder einzeln weggelassen, fehlende Pflichtkarten aus
+   * vorhandenen ergänzt. Liefert { concept, repaired } oder { reason } wenn es nicht zu retten ist.
+   */
+  function aiRepairConcept(c) {
+    if (!c || typeof c !== 'object') return { reason: 'keine Karten' };
+    var repaired = 0, out = [];
+    var raw = (Array.isArray(c.slides) ? c.slides : []).filter(function (x) { return x && typeof x === 'object'; });
+    raw.forEach(function (orig, idx) {
+      var sl = Object.assign({}, orig);
+      sl.type = String(sl.type || '').trim();
+      if (!ALLOWED_TYPES[sl.type]) { repaired++; return; }
+      if (!aiStr(sl.id)) sl.id = c.id + 'k' + (idx + 1);
+      ['text', 'subtext', 'prompt', 'answer', 'fix', 'task', 'solution', 'wrong_phrase', 'sourceRef'].forEach(function (k) {
+        if (sl[k] != null && typeof sl[k] !== 'string') { sl[k] = String(sl[k]); repaired++; }
+      });
+      var t = sl.type;
+      if (t === 'info') {
+        if (!aiStr(sl.text) && aiStr(sl.subtext)) { sl.text = sl.subtext; sl.subtext = ''; repaired++; }
+        if (!aiStr(sl.text)) { repaired++; return; }
+      } else if (t === 'swipe') {
+        if (!aiStr(sl.text)) { repaired++; return; }
+        if (typeof sl.is_bullshit !== 'boolean') { sl.is_bullshit = sl.is_bullshit === 'true' || sl.is_bullshit === 1; repaired++; }
+      } else if (t === 'tap_choice') {
+        var opts = Array.isArray(sl.options) ? sl.options.map(function (o) { return String(o == null ? '' : o).trim(); }) : [];
+        var ci = Number(sl.correct_index);
+        var correct = Number.isInteger(ci) && ci >= 0 && ci < opts.length ? opts[ci] : '';
+        if (!aiStr(sl.text) || !correct) { repaired++; return; }
+        var clean = opts.filter(Boolean);
+        if (clean.length < 2) { repaired++; return; }
+        if (clean.length !== opts.length || sl.correct_index !== clean.indexOf(correct)) repaired++;
+        sl.options = clean;
+        sl.correct_index = clean.indexOf(correct);
+      } else if (t === 'tap_error') {
+        if (!aiStr(sl.text)) { repaired++; return; }
+        var phrase = getWrongPhrase(sl);
+        if (!phrase || countPhraseOccurrences(sl.text, phrase) === 0) {
+          var found = phrase ? aiFindLoosePhrase(sl.text, phrase) : '';
+          if (found) {
+            sl.wrong_phrase = found;
+            delete sl.wrong_word;
+            delete sl.wrong_occurrence;
+          } else {
+            // Fehlerstelle nicht auffindbar: als Bullshit-Check weiterverwenden (die Aussage ist ja falsch)
+            sl = { id: sl.id, type: 'swipe', text: sl.text, is_bullshit: true, fix: sl.fix || '', sourceRef: sl.sourceRef, apply: sl.apply };
+          }
+          repaired++;
+        } else if (sl.wrong_occurrence !== undefined) {
+          var wo = parseInt(sl.wrong_occurrence, 10);
+          var cnt = countPhraseOccurrences(sl.text, phrase);
+          if (!(wo >= 1 && wo <= cnt)) { delete sl.wrong_occurrence; repaired++; } else sl.wrong_occurrence = wo;
+        }
+      } else if (t === 'recall') {
+        if (!aiStr(sl.prompt) || !aiStr(sl.answer)) { repaired++; return; }
+        var kps = Array.isArray(sl.keypoints) ? sl.keypoints.map(function (k) { return String(k == null ? '' : k).trim(); }).filter(Boolean) : [];
+        if (!kps.length) { kps = aiSentences(sl.answer).slice(0, 3); if (!kps.length) kps = [aiPlain(sl.answer)]; repaired++; }
+        sl.keypoints = kps;
+      } else if (t === 'exam_task') {
+        if (!(aiStr(sl.task) || aiStr(sl.prompt)) || !aiStr(sl.solution)) { repaired++; return; }
+        if (sl.rubric !== undefined && !Array.isArray(sl.rubric)) { sl.rubric = []; repaired++; }
+      }
+      out.push(sl);
+    });
+    var first = function (ty) { for (var i = 0; i < out.length; i++) if (out[i].type === ty) return out[i]; return null; };
+    var info = first('info'), recall = first('recall');
+    var hasRecog = out.some(function (x) { return x.type === 'swipe' || x.type === 'tap_choice' || x.type === 'tap_error'; });
+    if (!info && !recall) return { reason: out.length ? 'Erklärung und Abrufkarte fehlen' : 'keine brauchbaren Karten' };
+    if (!info) { info = { id: c.id + 'xi', type: 'info', text: aiPlain(recall.answer), sourceRef: recall.sourceRef || c.sourceRef }; out.push(info); repaired++; }
+    if (!recall) {
+      var pts = aiSentences(info.text + (info.subtext ? ' ' + info.subtext : '')).slice(0, 3);
+      out.push({ id: c.id + 'xr', type: 'recall', prompt: 'Erkläre in eigenen Worten: ' + (c.title || 'dieses Thema'),
+        answer: aiPlain(info.text) + (info.subtext ? ' ' + aiPlain(info.subtext) : ''), keypoints: pts.length ? pts : [aiPlain(info.text)], sourceRef: info.sourceRef || c.sourceRef });
+      repaired++;
+    }
+    if (!hasRecog) {
+      out.push({ id: c.id + 'xs', type: 'swipe', text: aiPlain(info.text), is_bullshit: false, fix: 'Stimmt so.', sourceRef: info.sourceRef || c.sourceRef });
+      repaired++;
+    }
+    if (out.length < 3) return { reason: 'zu wenige Karten' };
+    return { concept: Object.assign({}, c, { title: aiStr(c.title) ? c.title : 'Thema', slides: out }), repaired: repaired };
+  }
+
+  /**
+   * Prüft das Deck Thema für Thema: erst reparieren, dann mit der normalen Import-Prüfung kontrollieren.
+   * Liefert { parsed, dropped: [{ id, title, reason }], repaired }.
    */
   function aiPrepareDeck(deck) {
-    if (!deck || !Array.isArray(deck.concepts)) return { parsed: null, dropped: [] };
+    if (!deck || !Array.isArray(deck.concepts)) return { parsed: null, dropped: [], repaired: 0 };
     var list = Array.isArray(deck.conceptList) ? deck.conceptList : [];
     function entryFor(c) {
       for (var i = 0; i < list.length; i++) if (list[i] && list[i].id === c.id) return list[i];
       return { id: c.id, title: c.title, sourceRef: c.sourceRef || 'Skript' };
     }
-    var whole = ImportValidator.validateFullImport(JSON.stringify({ title: deck.title, conceptList: list, concepts: deck.concepts, remaining: '' }));
-    if (whole.ok) return { parsed: whole.parsed, dropped: [] };
-    var keep = [], dropped = [];
+    var keep = [], dropped = [], repaired = 0;
     deck.concepts.forEach(function (c) {
       if (!c || typeof c !== 'object') return;
-      var one = ImportValidator.validateFullImport(JSON.stringify({ title: deck.title, conceptList: [entryFor(c)], concepts: [c], remaining: '' }));
-      if (one.ok) keep.push(c); else dropped.push(String(c.title || c.id || 'Thema'));
+      var title = String(c.title || c.id || 'Thema');
+      var rep = aiRepairConcept(c);
+      if (!rep.concept) { dropped.push({ id: c.id, title: title, reason: rep.reason }); return; }
+      var one = ImportValidator.validateFullImport(JSON.stringify({ title: deck.title, conceptList: [entryFor(c)], concepts: [rep.concept], remaining: '' }));
+      if (!one.ok) { dropped.push({ id: c.id, title: title, reason: 'Karten unvollständig' }); return; }
+      keep.push(rep.concept);
+      repaired += rep.repaired;
     });
-    if (!keep.length) return { parsed: null, dropped: dropped };
+    if (!keep.length) return { parsed: null, dropped: dropped, repaired: repaired };
     var rest = ImportValidator.validateFullImport(JSON.stringify({ title: deck.title, conceptList: keep.map(entryFor), concepts: keep, remaining: '' }));
-    return { parsed: rest.ok ? rest.parsed : null, dropped: dropped };
+    return { parsed: rest.ok ? rest.parsed : null, dropped: dropped, repaired: repaired };
   }
 
   function aiCountSlides(concepts) {
@@ -7650,7 +8755,9 @@
   }
 
   function aiSyncTarget() {
-    aiTitleWrapEl.style.display = aiTargetSelectEl.value === '__NEW__' ? '' : 'none';
+    var isNew = aiTargetSelectEl.value === '__NEW__';
+    aiTitleWrapEl.style.display = isNew ? '' : 'none';
+    aiCollectionWrapEl.style.display = isNew && (store.collections || []).length ? '' : 'none';
   }
 
   function aiShowPreview() {
@@ -7662,11 +8769,18 @@
         '<span class="ai-preview-name">' + escapeHtml(c.title || ('Thema ' + (i + 1))) + '</span>' +
         '<span class="ai-preview-count">' + k + (k === 1 ? ' Karte' : ' Karten') + '</span></label></li>';
     }).join('');
-    var d = aiResult.dropped;
-    aiPreviewNoteEl.textContent = d.length
-      ? (d.length === 1 ? '1 Thema' : d.length + ' Themen') + ' konnte die KI nicht sauber erstellen und wurde weggelassen: ' + d.join(', ') + '.'
-      : '';
-    aiPreviewNoteEl.hidden = !d.length;
+    var d = aiResult.dropped || [];
+    var notes = [];
+    if (aiResult.repaired) notes.push(aiResult.repaired + (aiResult.repaired === 1 ? ' Karte wurde' : ' Karten wurden') + ' automatisch repariert.');
+    if (d.length) {
+      notes.push('Weggelassen: ' + d.map(function (x) {
+        return typeof x === 'string' ? x : (x.title + (x.reason ? ' (' + x.reason + ')' : ''));
+      }).join(', ') + '.');
+    }
+    aiPreviewNoteEl.textContent = notes.join(' ');
+    aiPreviewNoteEl.hidden = !notes.length;
+    aiRetryBtn.hidden = !(d.length && aiJob && d.some(function (x) { return x && x.id; }));
+    aiCollectionSelectEl.innerHTML = collectionOptionsHtml(focusCollectionId && findCollection(store, focusCollectionId) ? focusCollectionId : null);
     var opts = '<option value="__NEW__">Neues Deck</option>';
     for (var i = 0; i < store.decks.length; i++) {
       opts += '<option value="' + escapeHtml(store.decks[i].id) + '">An bestehendes Deck anhängen: ' + escapeHtml(store.decks[i].title) + '</option>';
@@ -7679,6 +8793,161 @@
     aiSyncUI();
   }
 
+  // ---- D2: Import mit Paketen – lässt sich unterbrechen und fortsetzen ----------------
+  function aiSaveJob() {
+    if (!aiJob) return Promise.resolve();
+    return SafetyDB.set('ai-job', aiJob).catch(function () {});
+  }
+  function aiClearJob() {
+    aiJob = null;
+    aiJobFiles = null;
+    return Promise.all([SafetyDB.del('ai-job'), SafetyDB.del('ai-job-files')]).catch(function () {});
+  }
+  function aiOpenTodo() {
+    if (!aiJob) return [];
+    return aiJob.list.filter(function (e) { return !aiJob.attempted[e.id]; });
+  }
+
+  /** Verarbeitet eine Zeile des Servers (outline, resume, batch, pause, done, error). */
+  function aiHandleLine(line) {
+    if (!line || typeof line !== 'object') return;
+    if (line.quota) aiQuota = line.quota;
+    if (line.type === 'outline') {
+      aiJob = { jobId: line.jobId, title: line.title || 'Neues Deck', list: line.conceptList || [], concepts: {}, attempted: {}, missing: {},
+        createdAt: Date.now(), resumes: 0, ready: false };
+      aiProgress = { done: 0, of: Math.max(1, Math.ceil(aiJob.list.length / 5)) };
+      aiSaveJob();
+    } else if (line.type === 'resume') {
+      aiProgress = { done: 0, of: Math.max(1, Math.ceil((line.todo || []).length / 5)) };
+    } else if (line.type === 'batch' && aiJob) {
+      (line.concepts || []).forEach(function (c) { if (c && c.id) aiJob.concepts[c.id] = c; });
+      (line.attempted || []).forEach(function (id) { aiJob.attempted[id] = true; });
+      (line.missing || []).forEach(function (m) { if (m && m.id) aiJob.missing[m.id] = true; });
+      aiProgress = { done: line.done || 0, of: line.of || (aiProgress && aiProgress.of) || 1 };
+      aiSaveJob();
+    } else if (line.type === 'error') {
+      aiStreamError = line;
+    }
+  }
+
+  /** Liest die Zeilen der Server-Antwort nacheinander. */
+  function aiReadLines(body, onLine) {
+    var reader = body.getReader(), dec = new TextDecoder(), buf = '';
+    function feed(text) {
+      buf += text;
+      var parts = buf.split('\n');
+      buf = parts.pop();
+      parts.forEach(function (p) { if (p.trim()) { try { onLine(JSON.parse(p)); } catch (err) {} } });
+    }
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) { feed(dec.decode() + '\n'); return; }
+        feed(dec.decode(r.value, { stream: true }));
+        return pump();
+      });
+    }
+    return pump();
+  }
+
+  function aiBusyText() {
+    var p = aiProgress, t = aiElapsed();
+    var leave = ' · Du kannst die App kurz verlassen – es geht weiter, sobald du zurück bist.';
+    if (!aiJob) return 'Die KI liest dein Dokument … ' + t + leave;
+    var n = aiJob.list.length;
+    return n + (n === 1 ? ' Thema' : ' Themen') + ' gefunden – erstelle Karten' + (p ? ': Paket ' + Math.min(p.of, p.done + 1) + ' von ' + p.of : '') + ' … ' + t + leave;
+  }
+
+  function aiRunStream(payload) {
+    aiBusy = true;
+    aiStreamError = null;
+    aiSetStatus('busy', aiBusyText());
+    clearInterval(aiTimer);
+    aiTimer = setInterval(function () { if (aiBusy) aiSetStatus('busy', aiBusyText()); }, 1000);
+    aiSyncUI();
+    return fetch(aiServerUrl() + '/deck/stream', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    }).then(function (res) {
+      var ct = res.headers.get('Content-Type') || '';
+      if (!res.ok || ct.indexOf('ndjson') === -1 || !res.body) {
+        return res.json().catch(function () { return {}; }).then(function (b) { aiStreamFailed(res.status, b); });
+      }
+      return aiReadLines(res.body, aiHandleLine).then(aiStreamEnded, aiStreamEnded);
+    }).catch(function () { aiStreamEnded(); });
+  }
+
+  function aiStop() {
+    aiBusy = false;
+    clearInterval(aiTimer);
+  }
+
+  /** Der Server hat gleich zu Beginn abgelehnt (Code, Limit, abgelaufener Auftrag …). */
+  function aiStreamFailed(status, b) {
+    aiStop();
+    if (b && b.quota) aiQuota = b.quota;
+    if (aiJob && (b.error === 'job_expired' || b.error === 'job_mismatch' || b.error === 'job_exhausted')) {
+      var have = Object.keys(aiJob.concepts).length;
+      if (have) { aiFinishJob(); aiSetStatus('error', aiErrorMessage(status, b) + ' Fertig gewordene Themen stehen in der Vorschau.'); }
+      else {
+        if (aiJobFiles) { aiFiles = aiJobFiles.slice(); aiRenderFiles(); }
+        aiClearJob();
+        aiSetStatus('error', aiErrorMessage(status, b) + ' Tippe auf „Karten erstellen“, um neu zu starten.');
+      }
+    } else {
+      aiSetStatus('error', aiErrorMessage(status, b));
+    }
+    aiSyncUI();
+  }
+
+  /** Antwort zu Ende (fertig, Pause oder abgebrochene Verbindung). */
+  function aiStreamEnded() {
+    aiStop();
+    if (!aiJob) {
+      aiSetStatus('error', aiStreamError ? aiErrorMessage(0, aiStreamError) : 'Die Verbindung ist abgerissen, bevor die Gliederung fertig war. Bitte nochmal versuchen.');
+      if (aiJobFiles && !aiFiles.length) { aiFiles = aiJobFiles.slice(); aiRenderFiles(); }
+      aiSyncUI();
+      return;
+    }
+    if (aiStreamError) {
+      aiSetStatus('error', aiErrorMessage(0, aiStreamError) + ' Mit „Weitermachen“ geht es weiter.');
+      aiSyncUI();
+      return;
+    }
+    if (!aiOpenTodo().length) { aiFinishJob(); return; }
+    if (document.visibilityState === 'visible') {
+      aiSetStatus('busy', 'Mache weiter …');
+      setTimeout(function () { aiResume(); }, 800);
+    } else {
+      aiSetStatus('busy', 'Pausiert – geht weiter, sobald BrainFeed wieder offen ist.');
+    }
+    aiSyncUI();
+  }
+
+  function aiLoadJobFiles() {
+    if (aiJobFiles) return Promise.resolve(aiJobFiles);
+    return SafetyDB.get('ai-job-files').then(function (f) { aiJobFiles = Array.isArray(f) ? f : null; return aiJobFiles; }).catch(function () { return null; });
+  }
+
+  /** Setzt den Import fort – mit den offenen Themen oder (ids) gezielt mit bestimmten. */
+  function aiResume(ids) {
+    if (aiBusy || !aiJob) return;
+    aiLoadJobFiles().then(function (files) {
+      if (!files || !files.length) {
+        if (Object.keys(aiJob.concepts).length) aiFinishJob();
+        else { aiClearJob(); aiSetStatus('error', 'Die Dateien des unterbrochenen Imports sind nicht mehr da – bitte neu starten.'); aiSyncUI(); }
+        return;
+      }
+      var todo = ids ? aiJob.list.filter(function (e) { return ids[e.id]; }) : aiOpenTodo();
+      if (!todo.length) { aiFinishJob(); return; }
+      if (!aiStartedAt) aiStartedAt = Date.now();
+      aiJob.resumes = (aiJob.resumes || 0) + 1;
+      aiJob.ready = false;
+      aiResult = null;
+      aiSaveJob();
+      aiRunStream(aiBuildPayload(files, { jobId: aiJob.jobId, todo: todo }));
+    });
+  }
+
+  /** Neuer Import mit den gewählten Dateien. */
   function aiGenerate() {
     if (aiBusy) return;
     if (!aiServerUrl()) { aiSetStatus('error', 'Bitte zuerst die Server-Adresse eintragen.'); return; }
@@ -7686,42 +8955,74 @@
     if (!settings.aiConsent) { aiSetStatus('error', 'Bitte erst den Datenschutz-Hinweis bestätigen (Häkchen).'); return; }
     if (!aiFiles.length) { aiSetStatus('error', 'Erst ein Foto aufnehmen oder eine Datei wählen.'); return; }
     var files = aiFiles.slice();
-    aiResult = null;
-    aiBusy = true;
-    aiStartedAt = Date.now();
-    var busyText = function () { return 'Die KI liest dein Dokument und erstellt Karten … ' + aiElapsed() + ' · Bitte die App so lange offen lassen.'; };
-    aiSetStatus('busy', busyText());
-    clearInterval(aiTimer);
-    aiTimer = setInterval(function () { if (aiBusy) aiSetStatus('busy', busyText()); }, 1000);
+    aiClearJob().then(function () {
+      aiJobFiles = files;
+      // Dateien bleiben bis zum Abschluss auf dem Gerät – damit ein unterbrochener Import weiterlaufen kann
+      SafetyDB.set('ai-job-files', files).catch(function () {});
+      aiResult = null;
+      aiProgress = null;
+      aiStartedAt = Date.now();
+      aiFiles = [];
+      aiRenderFiles();
+      aiRunStream(aiBuildPayload(files));
+    });
+  }
+
+  /** Alles beisammen: Themen reparieren, prüfen und die Vorschau zeigen. */
+  function aiFinishJob() {
+    if (!aiJob) return;
+    aiStop();
+    var concepts = [], missingDropped = [];
+    aiJob.list.forEach(function (e) {
+      var c = aiJob.concepts[e.id];
+      if (c) concepts.push(c);
+      else missingDropped.push({ id: e.id, title: e.title, reason: aiJob.attempted[e.id] ? 'KI hat es nicht geliefert' : 'nicht fertig geworden' });
+    });
+    var prep = aiPrepareDeck({ title: aiJob.title, conceptList: aiJob.list, concepts: concepts });
+    aiJob.ready = true;
+    aiSaveJob();
+    if (!prep.parsed) {
+      aiResult = null;
+      aiSetStatus('error', 'Die KI hat keine brauchbaren Karten geliefert – mit „Weitermachen“ kannst du es nochmal versuchen.');
+      aiJob.ready = false;
+      aiJob.attempted = {};
+      aiJob.concepts = {};
+      aiSaveJob();
+      aiSyncUI();
+      return;
+    }
+    aiResult = { parsed: prep.parsed, dropped: missingDropped.concat(prep.dropped), repaired: prep.repaired };
+    aiShowPreview();
+    aiSetStatus('ok', 'Fertig' + (aiStartedAt ? ' nach ' + aiElapsed() : '') + ' – wähle aus, was ins Deck soll.');
     aiSyncUI();
-    aiPost('/deck', aiBuildPayload(files)).then(function (r) {
-      aiBusy = false;
-      clearInterval(aiTimer);
-      var b = r.body || {};
-      if (b.quota) aiQuota = b.quota;
-      if (r.status === 200 && b.ok && b.deck) {
-        var prep = aiPrepareDeck(b.deck);
-        var skipped = (b.stats && b.stats.skipped) || [];
-        if (!prep.parsed) {
-          aiSetStatus('error', 'Die KI hat keine brauchbaren Karten geliefert – bitte nochmal versuchen.');
-        } else {
-          aiResult = { parsed: prep.parsed, dropped: skipped.concat(prep.dropped) };
-          aiFiles = [];
-          aiRenderFiles();
-          aiShowPreview();
-          aiSetStatus('ok', 'Fertig nach ' + aiElapsed() + ' – wähle aus, was ins Deck soll.');
-          aiPreviewEl.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
-        }
-      } else {
-        aiSetStatus('error', aiErrorMessage(r.status, b));
+  }
+
+  /** Weggelassene Themen gezielt nochmal anfragen (ohne erneute Abrechnung). */
+  function aiRetryDropped() {
+    if (!aiResult || !aiJob) return;
+    var ids = {};
+    (aiResult.dropped || []).forEach(function (d) {
+      if (d && d.id) { ids[d.id] = true; delete aiJob.concepts[d.id]; delete aiJob.attempted[d.id]; delete aiJob.missing[d.id]; }
+    });
+    if (!Object.keys(ids).length) return;
+    aiStartedAt = Date.now();
+    aiResume(ids);
+  }
+
+  /** Beim Start bzw. Zurückkommen: unterbrochenen oder fertigen Import wieder aufnehmen. */
+  function aiRestoreJob() {
+    return SafetyDB.get('ai-job').then(function (job) {
+      if (!job || !job.jobId || !Array.isArray(job.list)) return;
+      aiJob = job;
+      if (job.ready) {
+        aiFinishJob();
+        showToast('Dein KI-Deck ist fertig – unter + → Stoff laden');
+      } else if (aiServerUrl() && settings.aiCode) {
+        showToast('Der KI-Import wird fortgesetzt');
+        aiResume();
       }
       aiSyncUI();
-    }).catch(function () {
-      aiBusy = false;
-      clearInterval(aiTimer);
-      aiSetStatus('error', 'Keine Verbindung zum KI-Server. Bist du online? Es wurden keine Seiten berechnet.');
-      aiSyncUI();
-    });
+    }).catch(function () {});
   }
 
   function aiAccept() {
@@ -7737,7 +9038,7 @@
     });
     var target = aiTargetSelectEl.value;
     var isNew = target === '__NEW__';
-    var col = isNew && focusCollectionId && findCollection(store, focusCollectionId) ? focusCollectionId : null;
+    var col = isNew && aiCollectionSelectEl.value && findCollection(store, aiCollectionSelectEl.value) ? aiCollectionSelectEl.value : null;
     var res = importDeckIntoStore(store, deck, {
       titleOverride: isNew ? aiTitleInputEl.value.trim() : '',
       appendToDeckId: isNew ? null : target,
@@ -7747,6 +9048,7 @@
     saveStore(store, STORE_KEY);
     feedDirty = true;
     aiResult = null;
+    aiClearJob();
     aiSetStatus('', '');
     aiSyncUI();
     closeModal();
@@ -7788,7 +9090,21 @@
   aiGenerateBtn.addEventListener('click', aiGenerate);
   aiPreviewListEl.addEventListener('change', aiUpdatePreviewStats);
   aiTargetSelectEl.addEventListener('change', aiSyncTarget);
-  aiDiscardBtn.addEventListener('click', function () { aiResult = null; aiSetStatus('', ''); aiSyncUI(); });
+  aiDiscardBtn.addEventListener('click', function () { aiResult = null; aiClearJob(); aiSetStatus('', ''); aiSyncUI(); });
+  aiResumeBtn.addEventListener('click', function () { aiStartedAt = Date.now(); aiResume(); });
+  aiRetryBtn.addEventListener('click', aiRetryDropped);
+  Array.prototype.forEach.call(document.querySelectorAll('[data-ai-detail]'), function (b) {
+    b.addEventListener('click', function () {
+      if (aiBusy) return;
+      settings.aiDetail = b.dataset.aiDetail === 'detailed' ? 'detailed' : 'compact';
+      saveSettings();
+      aiSyncUI();
+    });
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && aiJob && !aiJob.ready && !aiBusy && !aiStreamError) aiResume();
+  });
+  setTimeout(aiRestoreJob, 1500);
   aiAcceptBtn.addEventListener('click', aiAccept);
   aiSyncUI();
 
@@ -9470,20 +10786,21 @@
       }
       return { title: 'T', conceptList: concepts.map(function (c) { return { id: c.id, title: c.title, sourceRef: c.sourceRef }; }), concepts: concepts };
     }
-    test('v11.6 Fehlertolerant: ein kaputtes Thema fällt heraus, der Rest kommt ins Deck', function () {
+    test('v11.6 Fehlertolerant: Unrettbares fällt mit Grund heraus, der Rest kommt ins Deck', function () {
       var src = aiTestDeck(3), good = src.concepts, list = src.conceptList;
       var broken = JSON.parse(JSON.stringify(good[1]));
-      broken.slides = broken.slides.filter(function (sl) { return sl.type === 'info'; });
+      broken.slides = [{ id: 'x1', type: 'swipe', text: '', is_bullshit: true }, { id: 'x2', type: 'quatsch', text: 'a' }];
       var r = aiPrepareDeck({ title: 'T', conceptList: list, concepts: [good[0], broken, good[2]] });
       var all = aiPrepareDeck({ title: 'T', conceptList: list, concepts: good });
-      return r.parsed && r.parsed.concepts.length === 2 && r.dropped.length === 1 && r.dropped[0] === good[1].title &&
-        all.parsed && all.parsed.concepts.length === 3 && all.dropped.length === 0 && aiPrepareDeck(null).parsed === null;
+      return r.parsed && r.parsed.concepts.length === 2 && r.dropped.length === 1 && r.dropped[0].title === good[1].title &&
+        /keine brauchbaren Karten/.test(r.dropped[0].reason) &&
+        all.parsed && all.parsed.concepts.length === 3 && all.dropped.length === 0 && all.repaired === 0 && aiPrepareDeck(null).parsed === null;
     });
     test('v11.7 Vorschau: abgewählte Themen bleiben draußen, neues Deck mit eigenem Namen', function () {
       var src = aiTestDeck(3);
       var prep = aiPrepareDeck({ title: 'Vorschau-Test', conceptList: src.conceptList, concepts: src.concepts });
       var before = store.decks.length, wasOpen = isModalOpen;
-      aiResult = { parsed: prep.parsed, dropped: ['Kaputtes Thema'] };
+      aiResult = { parsed: prep.parsed, dropped: [{ title: 'Kaputtes Thema', reason: 'zu wenige Karten' }], repaired: 2 };
       aiShowPreview();
       var statsAll = aiPreviewStatsEl.textContent;
       aiPreviewListEl.querySelector('[data-ai-concept="1"]').checked = false;
@@ -9494,7 +10811,7 @@
       aiAccept();
       var deck = store.decks[store.decks.length - 1];
       var ok = store.decks.length === before + 1 && deck.title === 'Vorschau-Test (bitte löschen)' && deck.concepts.length === 2 &&
-        /^3 Themen/.test(statsAll) && /^2 Themen/.test(statsTwo) && aiPreviewEl.hidden && /Kaputtes Thema/.test(note);
+        /^3 Themen/.test(statsAll) && /^2 Themen/.test(statsTwo) && aiPreviewEl.hidden && /Kaputtes Thema \(zu wenige Karten\)/.test(note) && /2 Karten wurden automatisch repariert/.test(note);
       deleteDeckFromStore(store, deck.id);
       saveStore(store, STORE_KEY);
       if (wasOpen && !isModalOpen) openModal('settings');
@@ -9579,7 +10896,7 @@
     test('v12.4 Einstellungen haben einen eigenen Tab (Sicherung, Papierkorb, Erinnerungen, Signale, Tests)', function () {
       var tabs = Array.prototype.map.call(document.querySelectorAll('.modal-tab-btn'), function (b) { return b.dataset.modalTab; }).join(',');
       var panel = document.getElementById('panelSettings');
-      return tabs === 'decks,import,settings' && panel.contains(document.getElementById('backupBox')) && panel.contains(document.getElementById('trashBox')) &&
+      return tabs === 'decks,import,stats,settings' && panel.contains(document.getElementById('backupBox')) && panel.contains(document.getElementById('trashBox')) &&
         panel.contains(document.getElementById('pushBox')) && panel.contains(document.getElementById('settingsBox')) &&
         panel.contains(document.getElementById('runAllTestsBtn')) && !document.getElementById('panelTests') &&
         !document.getElementById('panelDecks').contains(document.getElementById('pushBox'));
@@ -9620,6 +10937,193 @@
         Object.getPrototypeOf(st.conceptStates) === Object.prototype && st.conceptStates.c1.stage === 1 &&
         st.attempts.length === 1 && st.userComments.s4.length === 1 && !st.userComments.s2 &&
         st.slideSeenAt.s2 === 100 && !('s1' in st.slideSeenAt) && !st.choiceOrders.s2;
+    });
+    // ---- v12: KI-Import D1–D5 ----
+    test('v12.8 D5 Körnung: „Kompakt“ fasst zusammen (≈ 0,6 Themen je Seite), „Ausführlich“ gliedert fein', function () {
+      var c = aiOutlinePrompt('compact', 30), d = aiOutlinePrompt('detailed', 30), one = aiOutlinePrompt('compact', 1);
+      return /Kerngedanke/.test(c) && /etwa 18 Themen, höchstens 23/.test(c) && /ausführlich/.test(d) && /etwa 45 Themen, höchstens 60/.test(d) &&
+        /1 Seite\): etwa 3 Themen/.test(one) && /conceptList/.test(c) && /Foto N/.test(c);
+    });
+    test('v12.9 D4 Reparieren statt verwerfen: Fehlerstelle, Antwortindex, fehlende Pflichtkarten', function () {
+      var r1 = aiRepairConcept({ id: 'k1', title: 'T1', slides: [
+        { id: 'a', type: 'info', text: 'Lernen braucht Pausen.' },
+        { id: 'b', type: 'tap_error', text: 'Lernen braucht KEINE Pausen.', wrong_phrase: 'keine pausen' },
+        { id: 'c', type: 'recall', prompt: 'Warum Pausen?', answer: 'Weil Abstand das Behalten stärkt. Das zeigt die Forschung.' }
+      ] });
+      var r2 = aiRepairConcept({ id: 'k2', title: 'T2', slides: [
+        { id: 'a', type: 'info', text: 'Kern.' },
+        { id: 'b', type: 'tap_error', text: 'Ganz anderer Satz.', wrong_phrase: 'gibt es nicht', fix: 'So nicht.' },
+        { id: 'c', type: 'tap_choice', text: 'Frage?', options: ['A', '', 'B'], correct_index: '2' }
+      ] });
+      var r3 = aiRepairConcept({ id: 'k3', title: 'Nur erklärt', slides: [{ id: 'a', type: 'info', text: 'Ein Satz. Noch ein Satz.' }] });
+      var r4 = aiRepairConcept({ id: 'k4', title: 'Leer', slides: [{ id: 'a', type: 'swipe', text: '' }] });
+      var b1 = r1.concept.slides[1], s2 = r2.concept.slides;
+      var ch = s2.filter(function (x) { return x.type === 'tap_choice'; })[0];
+      var t3 = r3.concept ? r3.concept.slides.map(function (x) { return x.type; }).sort().join(',') : '';
+      return b1.type === 'tap_error' && countPhraseOccurrences(b1.text, getWrongPhrase(b1)) === 1 && r1.concept.slides[2].keypoints.length === 2 &&
+        s2.some(function (x) { return x.type === 'swipe' && x.is_bullshit === true && x.text === 'Ganz anderer Satz.'; }) &&
+        ch.options.join('|') === 'A|B' && ch.correct_index === 1 && r2.concept.slides.some(function (x) { return x.type === 'recall'; }) &&
+        t3 === 'info,recall,swipe' && !r4.concept && /keine brauchbaren Karten/.test(r4.reason) &&
+        aiPrepareDeck({ title: 'T', conceptList: [{ id: 'k3', title: 'Nur erklärt', sourceRef: 'S. 1' }], concepts: [{ id: 'k3', title: 'Nur erklärt', sourceRef: 'S. 1', slides: [{ id: 'a', type: 'info', text: 'Ein Satz. Noch ein Satz.' }] }] }).parsed !== null;
+    });
+    test('v12.10 D2 Import in Paketen: Unterbrechung merkt sich Offenes, fertige Pakete gehen nicht verloren', function () {
+      var savedJob = aiJob, savedResult = aiResult, savedProgress = aiProgress;
+      var deck = aiTestDeck(7);
+      var list = deck.conceptList.map(function (e) { return { id: 'J-' + e.id, title: e.title, sourceRef: e.sourceRef }; });
+      var cs = deck.concepts.map(function (c) { return Object.assign({}, c, { id: 'J-' + c.id }); });
+      aiHandleLine({ type: 'outline', jobId: 'J', title: 'Paket-Test', conceptList: list, pagesCharged: 3 });
+      aiHandleLine({ type: 'batch', done: 1, of: 2, concepts: cs.slice(0, 4), missing: [list[4]], attempted: list.slice(0, 5).map(function (e) { return e.id; }) });
+      var open = aiOpenTodo().map(function (e) { return e.id; }).join(',');
+      var progress = aiBusyText();
+      aiHandleLine({ type: 'batch', done: 2, of: 2, concepts: cs.slice(5), missing: [], attempted: list.slice(5).map(function (e) { return e.id; }) });
+      var open2 = aiOpenTodo().length;
+      aiFinishJob();
+      var ok = open === 'J-c6,J-c7' && /7 Themen gefunden/.test(progress) && /Paket 2 von 2/.test(progress) && /verlassen/.test(progress) && open2 === 0 &&
+        aiResult && aiResult.parsed.concepts.length === 6 && aiResult.dropped.length === 1 && aiResult.dropped[0].reason === 'KI hat es nicht geliefert' &&
+        !aiRetryBtn.hidden;
+      aiJob = savedJob; aiResult = savedResult; aiProgress = savedProgress;
+      if (!aiJob) SafetyDB.del('ai-job');
+      aiSyncUI();
+      return ok;
+    });
+    test('v12.11 D3 Sammlung beim KI-Import wählen', function () {
+      var col = createCollection(store, 'Test-Sammlung (bitte löschen)');
+      var src = aiTestDeck(2);
+      var prep = aiPrepareDeck({ title: 'Sammlungs-Test', conceptList: src.conceptList, concepts: src.concepts });
+      var savedJob = aiJob, wasOpen = isModalOpen;
+      aiJob = null;
+      aiResult = { parsed: prep.parsed, dropped: [], repaired: 0 };
+      aiShowPreview();
+      var visible = aiCollectionWrapEl.style.display !== 'none';
+      aiCollectionSelectEl.value = col.id;
+      aiTitleInputEl.value = 'Sammlungs-Test (bitte löschen)';
+      aiAccept();
+      var deck = store.decks[store.decks.length - 1];
+      var ok = visible && deck.title === 'Sammlungs-Test (bitte löschen)' && deck.collectionId === col.id;
+      deleteDeckFromStore(store, deck.id);
+      store.collections = store.collections.filter(function (c) { return c.id !== col.id; });
+      saveStore(store, STORE_KEY);
+      aiJob = savedJob;
+      if (wasOpen && !isModalOpen) openModal('settings');
+      return ok;
+    });
+    test('v12.12 D1 Vorschau-Liste ohne eigenen Scrollbereich (Finger bleibt nicht hängen)', function () {
+      var cs = getComputedStyle(aiPreviewListEl);
+      return cs.maxHeight === 'none' && cs.overflowY === 'visible';
+    });
+    // ---- v12: E und F ----
+    test('v12.13 E1 Datenschutz als Ebene: Zurück-Taste schließt nur sie, nicht die App', function () {
+      var base = desiredNavDepth();
+      openPrivacy();
+      var opened = isPrivacyOpen && !privacyOverlayEl.classList.contains('is-hidden') && desiredNavDepth() === base + 1;
+      var closed = closeTopLayer();
+      var link = document.querySelector('.ai-consent a[href="datenschutz.html"]') && document.querySelector('#panelSettings a[href="datenschutz.html"]');
+      return opened && closed && !isPrivacyOpen && privacyOverlayEl.classList.contains('is-hidden') && desiredNavDepth() === base && Boolean(link);
+    });
+    test('v12.14 E2 Lichtpunkte blenden am Rand weich aus statt zu springen; Gitterplätze gleiten', function () {
+      var o = { rFog: 100, wx: 50, wy: 50 };
+      var inside = orbEdgeFade(o, 400, 800);
+      o.wx = 450; var half = orbEdgeFade(o, 400, 800);
+      o.wx = 500; var atWrap = orbEdgeFade(o, 400, 800);
+      o.wx = -100; var afterWrap = orbEdgeFade(o, 400, 800);
+      var anyOrb = orbs.filter(function (x) { return !x.spark; })[0];
+      return inside === 1 && half > 0.3 && half < 0.7 && atWrap === 0 && afterWrap === 0 &&
+        anyOrb && typeof anyOrb.thx === 'number' && typeof anyOrb.hx === 'number';
+    });
+    test('v12.15 F1 Verbindungslinien: Standard an, per Schalter aus', function () {
+      var saved = SafeStorage.getItem(SETTINGS_KEY);
+      SafeStorage.removeItem(SETTINGS_KEY);
+      var fresh = loadSettings();
+      if (saved !== null) SafeStorage.setItem(SETTINGS_KEY, saved);
+      var before = settings.bgLines;
+      bgLinesToggleBtn.click();
+      var toggled = settings.bgLines === !(before !== false);
+      bgLinesToggleBtn.click();
+      return fresh.bgLines === true && toggled && settings.bgLines === (before !== false) && Boolean(document.getElementById('displayBox'));
+    });
+    test('v12.16 F2 Farben: Gelb und Orange dazu, Rot/Grün/Lila nur sanft – Statusfarben bleiben kräftig', function () {
+      var byName = {}; TOPIC_PALETTE.forEach(function (p) { byName[p.name] = p; });
+      var softOk = ['Sanftes Rot', 'Sanftes Grün', 'Sanftes Lila'].every(function (n) { return byName[n] && byName[n].s <= 0.5; });
+      var saved = pulseState.color.slice(), savedS = pulseState.strength;
+      pulseBokeh('correct'); var green = pulseState.color.slice();
+      pulseBokeh('wrong'); var red = pulseState.color.slice();
+      pulseState.color = saved; pulseState.strength = savedS;
+      return byName.Gelb && byName.Orange && softOk && TOPIC_HUES.length === TOPIC_PALETTE.length &&
+        green.join() === '52,211,153' && red.join() === '248,113,113';
+    });
+    test('v12.18 Sync-Codes: Länge, Alphabet ohne Verwechsler, Eingabe mit Leerzeichen/klein/als Link', function () {
+      var a = makeCode(16), b = makeCode(12);
+      var link = 'https://usanaymi.github.io/BrainFeed/#deck=ABCD-EFGH-JK23';
+      return isValidCode(a, 16) && isValidCode(b, 12) && a !== makeCode(16) && !/[IO01]/.test(a + b) &&
+        formatCode('ABCDEFGHJKLMNPQR') === 'ABCD-EFGH-JKLM-NPQR' &&
+        normalizeCode(' abcd efgh-jklm npqr ') === 'ABCDEFGHJKLMNPQR' && normalizeCode(link) === 'ABCDEFGHJK23' &&
+        !isValidCode('ABCDEFGHJKLMNPQ0', 16) && !isValidCode('ABCD', 16) && !isValidCode(a, 12);
+    });
+    test('v12.19 Teilen: nur Karten – kein Lernstand, keine Notizen, kein Datum; Empfang legt eine neue Kopie an', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(3), { activate: true }).deck;
+      d.examDate = '2027-01-15';
+      var c = d.concepts[0];
+      recordAttemptInStore(ts, { conceptId: c.id, slideId: c.slides[0].id, type: 'swipe', result: 'correct', now: 1000, sessionId: 'x' });
+      ts.userComments[c.slides[0].id] = [{ id: 'n1', text: 'PRIVATE-NOTIZ' }];
+      var p = sharePayload(d), txt = JSON.stringify(p);
+      var clean = txt.indexOf('PRIVATE-NOTIZ') === -1 && txt.indexOf('2027-01-15') === -1 && txt.indexOf(d.id) === -1 && txt.indexOf(c.id) === -1 &&
+        !('attempts' in p) && !('conceptStates' in p) && p.deck.concepts.length === 3;
+      // Empfang in denselben Speicher (eigenes Deck noch einmal): neue Kennungen, Name mit (2), aktiv im Feed, ohne Lernstand
+      var copy = parseSharedDeck(JSON.parse(txt));
+      var added = addSharedDeck(ts, copy, null);
+      var copy2 = addSharedDeck(ts, parseSharedDeck(JSON.parse(txt)), null);
+      var ids = {};
+      ts.decks.forEach(function (x) { x.concepts.forEach(function (cc) { ids[cc.id] = (ids[cc.id] || 0) + 1; }); });
+      var unique = Object.keys(ids).every(function (k) { return ids[k] === 1; });
+      var st = ts.conceptStates[added.concepts[0].id];
+      return clean && unique && ts.decks.length === 3 && added.id !== d.id && added.title === d.title + ' (2)' && copy2.title === d.title + ' (3)' &&
+        added.inFeed === true && added.examDate === null && st && st.stage === 0 && ts.activeDeckId === copy2.id &&
+        added.concepts[0].slides.length === c.slides.length && parseSharedDeck({ app: 'BrainFeed', kind: 'sync', deck: p.deck }) === null;
+    });
+    test('v12.20 Sync merkt nur Änderungen am echten Stand vor – und nur, wenn Sync an ist', function () {
+      var saved = syncState, savedTimer = syncTimer, savedConflict = syncConflict;
+      syncConflict = null;
+      syncState = { code: '', rev: 0 };
+      saveStore(createEmptyStore(), 'brainfeed_test_tmp');
+      var offOk = !syncState.dirty;
+      syncState = { code: 'ABCDEFGHJKLMNPQR', rev: 3, dirty: false, seq: 0, pushedAt: 0 };
+      syncTimer = 1;   // kein echter Upload im Test
+      var other = createEmptyStore();
+      saveStore(other, 'brainfeed_test_tmp');
+      var otherOk = !syncState.dirty;
+      syncApplying = true; syncNoteChange(); syncApplying = false;
+      var applyOk = !syncState.dirty;
+      syncNoteChange();
+      var onOk = syncState.dirty === true && syncState.seq === 1;
+      SafeStorage.removeItem('brainfeed_test_tmp');
+      syncState = saved; syncTimer = savedTimer; syncConflict = savedConflict;
+      saveSyncState();
+      // Nur angesehen (slideSeenAt) zählt nicht als echte Änderung, eine Antwort schon
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true }).deck;
+      var f0 = syncFingerprint(ts);
+      ts.slideSeenAt[d.concepts[0].slides[0].id] = 12345;
+      var seenOk = syncFingerprint(ts) === f0;
+      recordAttemptInStore(ts, { conceptId: d.concepts[0].id, slideId: d.concepts[0].slides[0].id, type: 'swipe', result: 'correct', now: 2000, sessionId: 'f' });
+      var answerOk = syncFingerprint(ts) !== f0;
+      return offOk && otherOk && applyOk && onOk && seenOk && answerOk;
+    });
+    test('v12.17 F3 Statistik: Lernzeit, Lerntage, Serie, Trefferquote, Gescrollt', function () {
+      var ts = createEmptyStore();
+      var d = importDeckIntoStore(ts, makeSyntheticDeck(2), { activate: true }).deck;
+      var c = d.concepts[0], now = new Date(2026, 11, 10, 20, 0, 0).getTime();
+      function at(daysAgo, minutes, result) {
+        recordAttemptInStore(ts, { conceptId: c.id, slideId: c.slides[0].id, type: 'swipe', result: result, now: now - daysAgo * DAY_MS + minutes * 60000, sessionId: 's' + daysAgo });
+      }
+      at(2, 0, 'correct'); at(2, 1, 'wrong'); at(2, 2, 'correct');   // vorgestern: 3 Antworten im Minutentakt
+      at(1, 0, 'correct');                                          // gestern
+      at(0, -60, 'correct'); at(0, -59, 'correct');                 // heute
+      at(5, 0, 'correct');                                          // vor 5 Tagen (Lücke)
+      var st = computeStats(ts, now);
+      return st.answers === 7 && st.correct === 6 && Math.round(st.rate * 100) === 86 && st.days === 4 && st.streak === 3 && st.longestStreak === 3 &&
+        st.timeMs === (4 * 20000 + 2 * 60000 + 60000) && st.week === 7 &&
+        formatDistance(100000) === '17 m' && formatDistance(10000000) === '1,7 km' && formatDuration(95 * 60000) === '1 Std. 35 Min.';
     });
     test('v10.6 Kaltstart: mit Aufwärmer ist Karte 1 bzw. 2 eine leichte Frage aus einem sitzenden Thema', function () {
       var ok = true;
@@ -9789,6 +11293,10 @@
       initializeStore();
       buildFeed('feed', false);
       if (settings.pushOn) setTimeout(function () { pushSync(false); }, 4000);
+      // v12-5: Sync – offener Konflikt bleibt bestehen, sonst beim Start abgleichen; geteilter Link öffnet das Deck
+      if (syncState.code && syncState.conflict) { syncConflict = syncState.conflict; syncSettingsDot(); showToast('Sync: zwei verschiedene Stände – bitte in den Einstellungen wählen'); }
+      else if (syncState.code) setTimeout(syncCheck, 1500);
+      setTimeout(shareCheckLink, 300);
       // Themenfarbe sofort setzen; nur die Ordnung des Nebels baut sich sichtbar auf
       bg.hue = bg.targetHue;
       if (migratedOnBoot) showToast('Alte Daten übernommen – Decks findest du über das +');

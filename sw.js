@@ -1,7 +1,7 @@
 /* BrainFeed Service Worker – macht die App offline nutzbar.
  * Strategie: Netz zuerst (neue Versionen kommen sofort an), bei fehlendem Netz der Cache.
  * Nach einem Update CACHE_VERSION erhöhen, damit alte Dateien aufgeräumt werden. */
-const CACHE_VERSION = 'brainfeed-v12-2';
+const CACHE_VERSION = 'brainfeed-v12-5';
 const APP_SHELL = [
   './',
   './index.html',

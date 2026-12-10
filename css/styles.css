@@ -1614,7 +1614,8 @@ html, body, button, input, textarea, select { font-family: 'Inter', system-ui, -
 .ai-preview-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .ai-preview-title { font-size: 14.5px; color: var(--text); }
 .ai-preview-stats { font-size: 12px; font-weight: 700; color: #c4b5fd; white-space: nowrap; }
-.ai-preview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 280px; overflow-y: auto; }
+/* D1: kein eigener Scrollbereich – das Fenster scrollt, der Finger bleibt nicht in der Liste hängen */
+.ai-preview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .ai-preview-item { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 10px; cursor: pointer; }
 .ai-preview-item:hover { background: rgba(255, 255, 255, 0.05); }
 .ai-preview-item input { width: 18px; height: 18px; flex: 0 0 18px; accent-color: #a78bfa; }
@@ -1686,3 +1687,65 @@ html, body, button, input, textarea, select { font-family: 'Inter', system-ui, -
 .dev-box > summary::before { content: '▸ '; }
 .dev-box[open] > summary::before { content: '▾ '; }
 .dev-box-inner { display: flex; flex-direction: column; gap: 10px; padding: 0 14px 14px; }
+
+
+/* v12 · KI-Import: Körnung, Fortsetzen */
+.ai-detail { display: flex; flex-direction: column; gap: 6px; }
+.seg { display: inline-flex; padding: 3px; border-radius: 12px; background: rgba(0, 0, 0, 0.3); border: 1px solid var(--border); }
+.seg-btn { min-height: 36px; padding: 6px 14px; border-radius: 9px; font-size: 12.5px; font-weight: 700; color: var(--text-muted); }
+.seg-btn.is-active { background: rgba(167, 139, 250, 0.25); color: var(--text); }
+.seg-btn:disabled { opacity: 0.55; }
+.ai-detail-hint { font-size: 11.5px; line-height: 1.4; color: var(--text-dim); }
+#aiRetryBtn { margin-top: 2px; }
+
+
+/* =========================================================================
+   v12 · DATENSCHUTZ-EBENE, STATISTIK, DARSTELLUNG
+   ========================================================================= */
+.privacy-overlay { position: fixed; inset: 0; z-index: 58; display: flex; align-items: stretch; justify-content: center;
+  background: rgba(3, 5, 12, 0.72); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  padding: calc(12px + var(--safe-top)) 12px calc(12px + var(--safe-bottom)); }
+.privacy-overlay.is-hidden { display: none; }
+.privacy-sheet { width: 100%; max-width: 680px; display: flex; flex-direction: column; border-radius: 20px; overflow: hidden;
+  background: #0b0e1c; border: 1px solid var(--border-strong); }
+.privacy-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.privacy-title { font-size: 15px; font-weight: 800; color: var(--text); }
+.privacy-close { width: 40px; height: 40px; border-radius: 12px; font-size: 24px; line-height: 1; color: var(--text-muted); }
+.privacy-body { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 18px 18px 28px; font-size: 14px; line-height: 1.6; color: #cbd5e1; }
+.privacy-body h1 { font-size: 1.35rem; margin: 0 0 4px; color: #fff; }
+.privacy-body h2 { font-size: 1rem; margin: 24px 0 6px; color: #fff; }
+.privacy-body p, .privacy-body li { color: #cbd5e1; }
+.privacy-body ul { padding-left: 20px; }
+.privacy-body a { color: #c4b5fd; }
+.privacy-body .meta { color: #94a3b8; font-size: 12.5px; margin: 0 0 16px; }
+.privacy-body .box { padding: 12px 14px; border-radius: 14px; background: rgba(124, 58, 237, 0.1); border: 1px solid rgba(167, 139, 250, 0.35); }
+.privacy-body .warn { background: rgba(251, 113, 133, 0.1); border-color: rgba(251, 113, 133, 0.4); }
+.settings-link { font-size: 13.5px; font-weight: 700; color: #c4b5fd; text-decoration: none; }
+
+/* vier Reiter in einer Zeile: Spalten nach Textlänge, kein Umbruch */
+.modal-tabs { grid-template-columns: auto auto auto auto; justify-content: space-between; gap: 2px; padding: 8px 10px; }
+.modal-tab-btn { font-size: 12px; padding: 8px 8px; white-space: nowrap; }
+.stats-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.stat-tile { display: flex; flex-direction: column; gap: 4px; padding: 14px; border-radius: 14px; background: rgba(255, 255, 255, 0.035); border: 1px solid var(--border); min-width: 0; }
+.stat-label { font-size: 11.5px; font-weight: 700; color: var(--text-muted); }
+.stat-value { font-size: 20px; font-weight: 700; color: var(--text); line-height: 1.2; overflow-wrap: anywhere; }
+.stat-caption { font-size: 11px; line-height: 1.35; color: var(--text-dim); }
+.stats-note { margin-top: 12px; }
+
+/* v12-5: Geräte-Sync und Teilen */
+.sync-row { display: flex; gap: 8px; align-items: stretch; }
+.sync-row .field-input { flex: 1 1 auto; min-width: 0; }
+.sync-row .ui-btn { flex: 0 0 auto; }
+.sync-msg { margin: 8px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--text-muted); }
+.sync-msg:empty { display: none; }
+.sync-msg.is-error { color: #fca5a5; }
+.sync-msg.is-warn { color: #fcd34d; }
+.sync-code-row { display: flex; gap: 8px; align-items: center; margin: 8px 0 4px; }
+.sync-code { flex: 1 1 auto; padding: 10px 12px; border-radius: 10px; background: rgba(0, 0, 0, 0.3); border: 1px solid var(--border); font: 700 13.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.03em; color: #fff; user-select: all; white-space: nowrap; min-width: 0; }
+.sync-conflict { border-color: rgba(252, 211, 77, 0.5); margin: 0 0 12px; }
+.sync-leave .ui-btn { font-size: 12.5px; }
+.ui-btn.is-danger { color: #fecaca; border-color: rgba(248, 113, 113, 0.6); background: rgba(248, 113, 113, 0.14); }
+#shareImportPreview .field-select { margin-bottom: 4px; }
+#syncBody .field-label, #shareImportPreview .field-label { display: block; margin: 12px 0 6px; }
+#syncBody > .field-input { width: 100%; }
+#syncBody .settings-desc + .field-label { margin-top: 4px; }

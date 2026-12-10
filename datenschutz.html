@@ -32,6 +32,7 @@
     keine Cookies und keine Analyse- oder Tracking-Werkzeuge. Nur wenn du den KI-Import selbst benutzt, werden die
     Fotos oder PDFs, die du auswählst, zur Verarbeitung übertragen – und danach nicht von BrainFeed gespeichert.
     Wenn du Erinnerungen einschaltest, kennt der Server nur Zeitpunkte (wann etwas fällig ist), keine Inhalte.
+    Geräte-Sync und geteilte Decks werden auf deinem Gerät verschlüsselt – der Server kann sie nicht lesen.
   </div>
 
   <h2>1. Verantwortlich</h2>
@@ -40,7 +41,8 @@
 
   <h2>2. Daten auf deinem Gerät</h2>
   <p>Decks, Lernstand, Antworten, Markierungen („Hä?“, „Merken“), eigene Kommentare und Einstellungen werden ausschließlich
-    im Speicher deines Browsers auf deinem Gerät abgelegt (localStorage). Sie werden nicht an uns übertragen.
+    im Speicher deines Browsers auf deinem Gerät abgelegt (localStorage). Sie werden nicht an uns übertragen –
+    außer du richtest selbst den Geräte-Sync ein oder teilst ein Deck (dann verschlüsselt, siehe Abschnitt 6).
     Du löschst sie, indem du die Website-Daten von BrainFeed in deinem Browser löschst oder die App vom Gerät entfernst.
     Gelöschte Decks liegen 30 Tage im Papierkorb – ebenfalls nur auf deinem Gerät.</p>
   <p><strong>Sicherungsdatei:</strong> „Sicherung speichern“ erzeugt eine Datei mit deinen Decks und deinem Lernstand direkt
@@ -67,6 +69,9 @@
       aus den Dateien die Karten und schickt das Ergebnis zurück.</li>
   </ul>
   <p><strong>Was gespeichert wird:</strong> BrainFeed speichert deine Dateien und die erzeugten Karten nicht auf dem Server.
+    Damit ein unterbrochener Import (z. B. wenn du die App kurz verlässt) weiterlaufen kann, merkt sich der Server bis zu
+    2 Stunden eine zufällige Auftragsnummer – ohne Inhalte. Die Dateien selbst bleiben bis zum Abschluss des Imports nur auf
+    deinem Gerät und werden danach dort gelöscht.
     Gespeichert wird nur, wie viele Seiten je Einladungscode und Monat verbraucht wurden (für das Monatslimit);
     dieser Zähler wird nach spätestens 13 Monaten automatisch gelöscht. Die erzeugten Karten liegen danach nur auf deinem Gerät.</p>
   <p><strong>Bei den Anbietern:</strong> Damit die Karten in mehreren Schritten entstehen können, hält Anthropic das Dokument
@@ -101,13 +106,31 @@
   <p><strong>Rechtsgrundlage:</strong> deine Einwilligung (Art. 6 Abs. 1 lit. a DSGVO), jederzeit widerrufbar über den
     Schalter in der App oder die Benachrichtigungs-Einstellungen deines Geräts.</p>
 
-  <h2>6. Deine Rechte</h2>
+  <h2>6. Geräte-Sync und Decks teilen</h2>
+  <p>Beides ist freiwillig und startet nur, wenn du es selbst einrichtest bzw. ein Deck teilst.</p>
+  <p><strong>Wie:</strong> Bevor etwas dein Gerät verlässt, wird es dort mit einem Schlüssel verschlüsselt
+    (AES-256-GCM), der aus deinem Sync- bzw. Teilen-Code berechnet wird. Der Code selbst wird nie übertragen.
+    Der Server erhält nur eine daraus abgeleitete Kennung, einen Prüfwert für das Ändern bzw. Löschen und die
+    verschlüsselten Daten. Ohne den Code kann niemand die Inhalte lesen – auch nicht der Betreiber.</p>
+  <p><strong>Welche Daten:</strong> beim Sync deine Decks und dein Lernstand (Antworten, Markierungen, eigene Notizen),
+    dazu unverschlüsselt der Zeitpunkt des letzten Abgleichs, eine laufende Nummer, die Größe und die grobe Geräteart
+    (z. B. „iPhone“ oder „Windows-PC“), damit die App bei zwei verschiedenen Ständen fragen kann. Beim Teilen nur die
+    Karten des Decks – ohne Lernstand, Markierungen und Notizen.</p>
+  <p><strong>Wo:</strong> im Speicher des Servers bei Cloudflare, Inc. (Speicherort EU).</p>
+  <p><strong>Wie lange:</strong> Sync-Daten, bis du „Sync löschen“ wählst, spätestens 400 Tage nach dem letzten
+    Abgleich. Geteilte Decks, bis du „Teilen beenden“ wählst, spätestens 90 Tage nach dem Teilen.</p>
+  <p><strong>Wichtig:</strong> Wer deinen Sync-Code hat, kann deinen Stand lesen und ändern; wer einen Teilen-Code hat,
+    kann eine Kopie des Decks laden. Gib Codes nur an Personen weiter, für die sie gedacht sind.</p>
+  <p><strong>Rechtsgrundlage:</strong> deine Einwilligung bzw. dein Wunsch, die Funktion zu nutzen (Art. 6 Abs. 1
+    lit. a und b DSGVO).</p>
+
+  <h2>7. Deine Rechte</h2>
   <p>Du hast das Recht auf Auskunft (Art. 15 DSGVO), Berichtigung (Art. 16), Löschung (Art. 17), Einschränkung der
     Verarbeitung (Art. 18), Datenübertragbarkeit (Art. 20), Widerspruch (Art. 21) und Widerruf einer Einwilligung
     (Art. 7 Abs. 3). Wende dich dafür an die oben genannte Adresse. Außerdem kannst du dich bei einer
     Datenschutz-Aufsichtsbehörde beschweren, insbesondere in dem Bundesland, in dem du wohnst.</p>
 
-  <h2>7. Änderungen</h2>
+  <h2>8. Änderungen</h2>
   <p>Wenn sich die App oder die eingesetzten Dienste ändern, passen wir diese Erklärung an. Es gilt die jeweils hier
     veröffentlichte Fassung.</p>
 

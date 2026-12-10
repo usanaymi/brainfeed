@@ -19,7 +19,7 @@
   <link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192" />
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="css/styles.css?v=12-2" />
+  <link rel="stylesheet" href="css/styles.css?v=12-5" />
 </head>
 <body>
   <div id="app">
@@ -189,8 +189,9 @@
         </div>
 
         <div class="modal-tabs">
-          <button type="button" class="modal-tab-btn is-active" data-modal-tab="decks">Meine Decks</button>
+          <button type="button" class="modal-tab-btn is-active" data-modal-tab="decks">Decks</button>
           <button type="button" class="modal-tab-btn" data-modal-tab="import">Stoff laden</button>
+          <button type="button" class="modal-tab-btn" data-modal-tab="stats">Statistik</button>
           <button type="button" class="modal-tab-btn" data-modal-tab="settings">Einstellungen<span id="settingsTabDot" class="tab-dot" hidden></span></button>
         </div>
 
@@ -249,7 +250,19 @@
               <span>Ich lade nur Lernunterlagen hoch – keine Fotos mit Namen oder anderen persönlichen Daten. Die Dateien werden zur Verarbeitung an Anthropic (USA) übertragen und von BrainFeed nicht gespeichert. <a href="datenschutz.html" target="_blank" rel="noopener">Datenschutz</a></span>
             </label>
 
+            <div class="ai-detail">
+              <div class="field-row">
+                <span class="field-label">Themen</span>
+                <div class="seg" role="radiogroup" aria-label="Wie fein soll gegliedert werden?">
+                  <button type="button" class="seg-btn" role="radio" data-ai-detail="compact">Kompakt</button>
+                  <button type="button" class="seg-btn" role="radio" data-ai-detail="detailed">Ausführlich</button>
+                </div>
+              </div>
+              <small id="aiDetailHint" class="ai-detail-hint"></small>
+            </div>
+
             <button id="aiGenerateBtn" type="button" class="ui-btn ui-btn-primary">Karten erstellen</button>
+            <button id="aiResumeBtn" type="button" class="ui-btn ui-btn-secondary" hidden>Weitermachen</button>
             <div id="aiStatus" class="ai-status" aria-live="polite"></div>
 
             <!-- Vorschau: erst hier entscheidet man, was ins Deck kommt -->
@@ -260,6 +273,7 @@
               </div>
               <ul id="aiPreviewList" class="ai-preview-list"></ul>
               <p id="aiPreviewNote" class="ai-preview-note"></p>
+              <button id="aiRetryBtn" type="button" class="ui-btn ui-btn-secondary" hidden>Weggelassene Themen nochmal erstellen</button>
               <div class="field-group">
                 <label for="aiTargetSelect" class="field-label">Wohin?</label>
                 <select id="aiTargetSelect" class="field-select"></select>
@@ -268,11 +282,29 @@
                 <label for="aiTitleInput" class="field-label">Name des Decks</label>
                 <input id="aiTitleInput" class="field-input" type="text" />
               </div>
+              <div id="aiCollectionWrap" class="field-group">
+                <label for="aiCollectionSelect" class="field-label">In Sammlung</label>
+                <select id="aiCollectionSelect" class="field-select"></select>
+              </div>
               <div class="ai-preview-actions">
                 <button id="aiDiscardBtn" type="button" class="ui-btn ui-btn-secondary">Verwerfen</button>
                 <button id="aiAcceptBtn" type="button" class="ui-btn ui-btn-primary">Ins Deck übernehmen</button>
               </div>
             </div>
+          </div>
+
+          <!-- v12-5: Deck von jemand anderem laden (Teilen-Code oder Link) -->
+          <div id="shareImportSection" class="step-section">
+            <div class="step-header">
+              <span class="step-title">Geteiltes Deck laden</span>
+            </div>
+            <p class="ai-hint">Hat dir jemand ein Deck geschickt? Code eingeben – du bekommst eine eigene Kopie.</p>
+            <div class="sync-row">
+              <input id="shareCodeInput" class="field-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="z. B. ABCD-EFGH-JKLM" />
+              <button id="shareImportBtn" type="button" class="ui-btn ui-btn-secondary">Laden</button>
+            </div>
+            <p id="shareImportMsg" class="sync-msg" aria-live="polite"></p>
+            <div id="shareImportPreview" class="backup-preview" hidden></div>
           </div>
 
           <details class="manual-import">
@@ -330,7 +362,13 @@
           </details>
         </div>
 
-        <!-- TAB 3: EINSTELLUNGEN -->
+        <!-- TAB 3: STATISTIK -->
+        <div id="panelStats" class="modal-panel scrollable">
+          <div id="statsGrid" class="stats-grid"></div>
+          <p id="statsNote" class="settings-desc stats-note"></p>
+        </div>
+
+        <!-- TAB 4: EINSTELLUNGEN -->
         <div id="panelSettings" class="modal-panel scrollable">
           <div id="backupBox" class="panel-section settings-group">
             <span class="panel-section-title">Sicherung</span>
@@ -364,6 +402,11 @@
               <span id="storageStatus" class="settings-label"></span>
               <button id="storagePersistBtn" type="button" class="ui-btn ui-btn-secondary storage-btn" hidden>Schützen</button>
             </div>
+          </div>
+
+          <div id="syncBox" class="panel-section settings-group">
+            <span class="panel-section-title">Geräte-Sync</span>
+            <div id="syncBody"></div>
           </div>
 
           <div id="trashBox" class="panel-section settings-group">
@@ -420,6 +463,21 @@
             <div class="toggle-row">
               <span id="vibrationLabel">Vibration</span>
               <button id="vibrationToggleBtn" type="button" class="switch-btn" role="switch" aria-checked="true"><span></span></button>
+            </div>
+          </div>
+
+          <div id="displayBox" class="panel-section settings-group">
+            <span class="panel-section-title">Darstellung</span>
+            <div class="toggle-row">
+              <span class="settings-label">Verbindungslinien im Hintergrund<small>Dünne Linien zwischen den Lichtpunkten, wenn ein Deck gut sitzt.</small></span>
+              <button id="bgLinesToggleBtn" type="button" class="switch-btn" role="switch" aria-checked="true" aria-label="Verbindungslinien im Hintergrund"><span></span></button>
+            </div>
+          </div>
+
+          <div class="panel-section settings-group">
+            <span class="panel-section-title">Rechtliches</span>
+            <div class="toggle-row">
+              <a href="datenschutz.html" class="settings-link">Datenschutzerklärung</a>
             </div>
           </div>
 
@@ -487,6 +545,17 @@
       </div>
     </div>
 
+    <!-- Datenschutz als Ebene in der App (Zurück-Taste schließt nur diese Ebene) -->
+    <div id="privacyOverlay" class="privacy-overlay is-hidden" role="dialog" aria-modal="true" aria-label="Datenschutzerklärung">
+      <div class="privacy-sheet">
+        <div class="privacy-head">
+          <span class="privacy-title">Datenschutz</span>
+          <button id="closePrivacyBtn" type="button" class="icon-btn privacy-close" aria-label="Schließen">×</button>
+        </div>
+        <div id="privacyBody" class="privacy-body scrollable"></div>
+      </div>
+    </div>
+
     <!-- Z-60: Toast -->
     <div class="toast-container">
       <div id="toastPill" class="toast-pill"></div>
@@ -500,7 +569,7 @@
     </div>
   </div>
 
-  <script src="js/app.js?v=12-2"></script>
-  <script src="js/pwa.js?v=12-2" defer></script>
+  <script src="js/app.js?v=12-5"></script>
+  <script src="js/pwa.js?v=12-5" defer></script>
 </body>
 </html>
